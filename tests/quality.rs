@@ -1,0 +1,207 @@
+//! Audio quality tests: these measure the engine rather than assert that code runs.
+
+use daw::analyze;
+use daw::commands::apply_command;
+use daw::dsp::*;
+use daw::model::Project;
+use daw::render::{render, RenderOpts};
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn project(cmds: Value) -> Project {
+    let mut p = Project::new("test");
+    for c in cmds.as_array().unwrap() {
+        apply_command(&mut p, c).unwrap_or_else(|e| panic!("{c}: {e}"));
+    }
+    p
+}
+
+fn opts(p: &Project, bars: i64, os: usize) -> RenderOpts {
+    RenderOpts { from: 0, to: bars * 3840, tail: 0.5, oversample: os, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(p) }
+}
+
+fn song() -> Project {
+    project(json!([
+        {"cmd":"set_project","tempo":110},
+        {"cmd":"add_track","name":"Drums","instrument":"drums","preset":"eighties"},
+        {"cmd":"add_track","name":"Bass","preset":"saw_bass","volume_db":-6},
+        {"cmd":"add_track","name":"Pad","preset":"analog_pad","volume_db":-10},
+        {"cmd":"add_track","name":"Verb","kind":"bus"},
+        {"cmd":"add_device","track":"verb","kind":"reverb","params":{"mix":1.0}},
+        {"cmd":"set_send","track":"pad","target":"verb","gain_db":-8},
+        {"cmd":"add_device","track":"pad","kind":"compressor","preset":"pump","sidechain":"drums"},
+        {"cmd":"add_device","track":"bass","kind":"saturator","params":{"drive":9}},
+        {"cmd":"add_device","track":"master","kind":"limiter","params":{"gain":6,"ceiling":-1}},
+        {"cmd":"add_clip","track":"drums","start":"1.1.0","length":"2b","loop":"1b","pattern":{"kick":"x...x...x...x...","snare":"....x.......x...","hat":"x.x.x.x.x.x.x.x."}},
+        {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"2b","loop":"1b","pattern":{"step":"1/8","A1":"xxxxxxxx"}},
+        {"cmd":"add_clip","track":"pad","start":"1.1.0","length":"2b","notes":"A3+C4+E4 1.1.0 2b"},
+    ]))
+}
+
+#[test]
+fn renders_are_deterministic() {
+    let p = song();
+    let a = render(&p, Path::new("."), &opts(&p, 2, 2));
+    let b = render(&p, Path::new("."), &opts(&p, 2, 2));
+    assert_eq!(a.frames.len(), b.frames.len());
+    assert!(a.frames.iter().zip(b.frames.iter()).all(|(x, y)| x == y), "two renders of the same project differ");
+    let st = analyze::analyze(&a.frames, a.sample_rate);
+    assert!(!st.silent);
+    assert!(a.frames.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+}
+
+#[test]
+fn limiter_holds_the_ceiling() {
+    let p = song();
+    let r = render(&p, Path::new("."), &opts(&p, 2, 1));
+    let peak = r.frames.iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+    let ceiling = db_to_gain(-1.0);
+    assert!(peak <= ceiling + 1e-9, "peak {peak} exceeds ceiling {ceiling}");
+    // and it is actually working, not just quiet
+    assert!(peak > ceiling * 0.8, "limiter never engaged (peak {peak})");
+}
+
+#[test]
+fn note_starts_are_sample_accurate() {
+    for (tempo, expect) in [(120.0, 24000usize), (123.0, 23415)] {
+        let p = project(json!([
+            {"cmd":"set_project","tempo":tempo},
+            {"cmd":"add_track","name":"Drums","instrument":"drums"},
+            {"cmd":"add_clip","track":"drums","start":"1.1.0","length":"1b","notes":"kick 1.2.0 1/16"},
+        ]));
+        let r = render(&p, Path::new("."), &opts(&p, 1, 1));
+        let first = r.frames.iter().position(|f| f[0].abs() > 1e-9).expect("kick is audible");
+        assert_eq!(first, expect, "kick at beat 2 of {tempo} BPM should start at sample {expect}");
+    }
+}
+
+#[test]
+fn latency_is_compensated() {
+    // Two identical synth tracks. One passes through a saturator set fully dry, which still
+    // delays its signal by the oversampler's latency. With compensation the mix must be
+    // identical to the same project without the saturator.
+    let base = json!([
+        {"cmd":"add_track","name":"A","preset":"arp"},
+        {"cmd":"add_track","name":"B","preset":"arp"},
+        {"cmd":"add_clip","track":"a","start":"1.1.0","length":"1b","notes":"C3 1.1.0 1/4; E3 1.2.0 1/4; G3 1.3.0 1/4"},
+        {"cmd":"add_clip","track":"b","start":"1.1.0","length":"1b","notes":"C3 1.1.0 1/4; E3 1.2.0 1/4; G3 1.3.0 1/4"},
+    ]);
+    let plain = project(base.clone());
+    let mut with = project(base);
+    apply_command(&mut with, &json!({"cmd":"add_device","track":"b","kind":"saturator","params":{"mix":0.0}})).unwrap();
+    let a = render(&plain, Path::new("."), &opts(&plain, 1, 1));
+    let b = render(&with, Path::new("."), &opts(&with, 1, 1));
+    let mut max_diff: f64 = 0.0;
+    let mut peak: f64 = 0.0;
+    for (x, y) in a.frames.iter().zip(b.frames.iter()) {
+        max_diff = max_diff.max((x[0] - y[0]).abs());
+        peak = peak.max(x[0].abs());
+    }
+    assert!(peak > 0.01);
+    assert!(max_diff < 1e-9, "tracks are misaligned: residual {max_diff} against peak {peak}");
+}
+
+#[test]
+fn halfband_round_trip_latency() {
+    // a slow sine passes at unity gain, delayed by exactly `latency` samples
+    let mut h = Halfband::new(63);
+    let lat = h.latency();
+    let sig = |i: usize| (i as f64 * 0.05).sin();
+    let out: Vec<f64> = (0..600).map(|i| { let up = h.up(sig(i)); h.down(up) }).collect();
+    let err = (200..600).map(|i| (out[i] - sig(i - lat)).abs()).fold(0.0, f64::max);
+    assert!(err < 1e-4, "round trip error {err}");
+}
+
+/// Ratio (dB) of the strongest non-harmonic component to the fundamental, below 20 kHz.
+fn alias_level(frames: &[Frame], sr: f64, f0: f64) -> f64 {
+    let size = 32768;
+    let (power, bin) = analyze::spectrum(&frames[4096..150000], sr, size);
+    let fund = power[(f0 / bin).round() as usize - 3..(f0 / bin).round() as usize + 4].iter().cloned().fold(0.0, f64::max);
+    let mut worst: f64 = 0.0;
+    for (i, p) in power.iter().enumerate() {
+        let f = i as f64 * bin;
+        if !(30.0..20000.0).contains(&f) {
+            continue;
+        }
+        let harmonic = (f / f0).round();
+        if (f - harmonic * f0).abs() < 10.0 * bin {
+            continue;
+        }
+        worst = worst.max(*p);
+    }
+    10.0 * (worst / fund).log10()
+}
+
+#[test]
+fn oscillator_aliasing_is_low() {
+    // A raw sawtooth at C7 (2093 Hz) is a hard case: dozens of harmonics above Nyquist.
+    let p = project(json!([
+        {"cmd":"add_track","name":"Saw","params":{"filter_type":"off","sustain":1.0,"vel_sens":0.0}},
+        {"cmd":"add_clip","track":"saw","start":"1.1.0","length":"2b","notes":"C7 1.1.0 2b"},
+    ]));
+    let f0 = midi_to_hz(96.0);
+    let r1 = render(&p, Path::new("."), &opts(&p, 2, 1));
+    let r2 = render(&p, Path::new("."), &opts(&p, 2, 2));
+    let r4 = render(&p, Path::new("."), &opts(&p, 2, 4));
+    let a1 = alias_level(&r1.frames, 48000.0, f0);
+    let a2 = alias_level(&r2.frames, 48000.0, f0);
+    let a4 = alias_level(&r4.frames, 48000.0, f0);
+    println!("aliasing relative to fundamental, saw at C7: 1x {a1:.1} dB, 2x {a2:.1} dB, 4x {a4:.1} dB");
+    assert!(a2 < a1, "oversampling should reduce aliasing");
+    assert!(a1 < -55.0, "1x (live) aliasing too high: {a1:.1} dB");
+    assert!(a2 < -70.0, "2x render aliasing too high: {a2:.1} dB");
+}
+
+#[test]
+fn saturator_does_not_alias() {
+    // Drive a 5 kHz sine hard: harmonics land at 15k, 25k, 35k... Without oversampling the
+    // ones above Nyquist fold back as inharmonic tones.
+    let p = project(json!([
+        {"cmd":"add_track","name":"Sine","params":{"osc1_wave":"sine","filter_type":"off","sustain":1.0}},
+        {"cmd":"add_device","track":"sine","kind":"saturator","params":{"drive":24}},
+        {"cmd":"add_clip","track":"sine","start":"1.1.0","length":"2b","notes":"D#8 1.1.0 2b"},
+    ]));
+    let f0 = midi_to_hz(111.0);
+    let r = render(&p, Path::new("."), &opts(&p, 2, 1));
+    let a = alias_level(&r.frames, 48000.0, f0);
+    println!("saturator aliasing at 24 dB drive on a {f0:.0} Hz sine: {a:.1} dB");
+    assert!(a < -55.0, "saturator aliasing too high: {a:.1} dB");
+}
+
+#[test]
+fn loudness_meter_matches_reference() {
+    // EBU R128: a 1 kHz stereo sine at -20 dBFS peak reads about -20 LUFS... per BS.1770 a
+    // 0 dBFS sine in both channels reads +0 LKFS minus nothing: -3.01 per channel, summed.
+    let sr = 48000.0;
+    let g = db_to_gain(-20.0);
+    let frames: Vec<Frame> = (0..(sr as usize * 5)).map(|i| [(2.0 * std::f64::consts::PI * 997.0 * i as f64 / sr).sin() * g; 2]).collect();
+    let (integrated, _, _) = analyze::lufs(&frames, sr);
+    assert!((integrated - (-20.0)).abs() < 0.2, "expected about -20 LUFS, got {integrated}");
+    let tp = analyze::true_peak(&frames);
+    assert!((gain_to_db(tp) - (-20.0)).abs() < 0.1);
+}
+
+#[test]
+fn sidechain_ducks_the_pad() {
+    // Same pad and compressor keyed from the drum track; only the drum pattern differs.
+    // The pad is rendered as a stem (drums soloed out), which must not disable the key.
+    let build = |kick: &str| {
+        project(json!([
+            {"cmd":"add_track","name":"Drums","instrument":"drums"},
+            {"cmd":"add_track","name":"Pad","preset":"analog_pad","params":{"attack":0.001}},
+            {"cmd":"add_clip","track":"drums","start":"1.1.0","length":"2b","loop":"1b","pattern":{"kick":kick}},
+            {"cmd":"add_clip","track":"pad","start":"1.1.0","length":"2b","notes":"A3+C4+E4 1.1.0 2b"},
+            {"cmd":"add_device","track":"pad","kind":"compressor","preset":"pump","sidechain":"drums"},
+        ]))
+    };
+    let stem = |p: &Project| {
+        let mut o = opts(p, 2, 1);
+        o.tracks = vec!["pad".into()];
+        let r = render(p, Path::new("."), &o);
+        (r.frames.iter().map(|f| f[0] * f[0]).sum::<f64>() / r.frames.len() as f64).sqrt()
+    };
+    let keyed = stem(&build("x...x...x...x..."));
+    let free = stem(&build("................"));
+    println!("pad stem rms with kick key {keyed:.4}, without {free:.4}");
+    assert!(keyed < free * 0.8, "sidechain did not duck: keyed {keyed}, unkeyed {free}");
+}

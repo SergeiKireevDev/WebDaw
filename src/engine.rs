@@ -1,0 +1,652 @@
+//! The audio engine: turns a project into audio, block by block.
+//!
+//! The same engine is used for live playback and for offline rendering. Note events are
+//! sample-accurate (blocks are split at event boundaries); automation and fader moves are
+//! evaluated once per block (at most 64 samples) and ramped.
+
+use crate::dsp::*;
+use crate::effects::{create_effect, Effect, FxCtx};
+use crate::instruments::{create_instrument, sinc_table, AudioData, Instrument};
+use crate::model::*;
+use crate::time::PPQ;
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const BLOCK: usize = 64;
+
+struct RtFx {
+    id: String,
+    kind: String,
+    dev: Box<dyn Effect>,
+    bypass: bool,
+    key: Option<usize>,
+}
+
+struct RtInst {
+    id: String,
+    kind: String,
+    dev: Box<dyn Instrument>,
+    sample: Option<String>,
+}
+
+struct RtTrack {
+    id: String,
+    inst: Option<RtInst>,
+    fx: Vec<RtFx>,
+    buf: Vec<Frame>,
+    /// Post-effects, pre-fader copy used as a sidechain key (so mute/solo do not kill the key).
+    pre: Vec<Frame>,
+    is_key: bool,
+    input: Vec<Frame>,
+    pending_off: Vec<(i64, u8)>,
+    gain: [f64; 2],
+    gain_init: bool,
+    comp: [DelayLine; 2],
+    comp_delay: usize,
+    peak: [f64; 2],
+    out: Option<usize>,
+    sends: Vec<(usize, f64)>,
+}
+
+#[derive(Clone, Copy)]
+struct Ev {
+    offset: usize,
+    on: bool,
+    pitch: u8,
+    vel: u8,
+}
+
+pub struct Engine {
+    pub sr: f64,
+    project: Arc<Project>,
+    dir: PathBuf,
+    tracks: Vec<Option<RtTrack>>,
+    order: Vec<usize>,
+    master: usize,
+    /// Timeline position in samples.
+    pub pos: i64,
+    pub playing: bool,
+    /// Loop range in ticks.
+    pub loop_range: Option<(i64, i64)>,
+    audio: HashMap<String, Option<Arc<AudioData>>>,
+    live: Vec<(String, u8, u8, bool)>,
+    events: Vec<Ev>,
+    total_latency: usize,
+    synced_rev: Option<u64>,
+}
+
+impl Engine {
+    pub fn new(sr: f64, dir: PathBuf) -> Engine {
+        Engine {
+            sr,
+            project: Arc::new(Project::new("empty")),
+            dir,
+            tracks: vec![],
+            order: vec![],
+            master: 0,
+            pos: 0,
+            playing: false,
+            loop_range: None,
+            audio: HashMap::new(),
+            live: vec![],
+            events: vec![],
+            total_latency: 0,
+            synced_rev: None,
+        }
+    }
+
+    pub fn samples_per_tick(&self) -> f64 {
+        self.sr * 60.0 / (self.project.tempo * PPQ as f64)
+    }
+
+    pub fn position_ticks(&self) -> f64 {
+        self.pos as f64 / self.samples_per_tick()
+    }
+
+    /// Output delay of the whole graph in samples (e.g. the master limiter's lookahead).
+    pub fn latency(&self) -> usize {
+        self.total_latency
+    }
+
+    pub fn seek(&mut self, tick: f64) {
+        self.pos = (tick * self.samples_per_tick()).round() as i64;
+        self.flush_notes();
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        if self.playing && !playing {
+            self.flush_notes();
+        }
+        self.playing = playing;
+    }
+
+    /// Queue a live note (audition from the UI or an agent).
+    pub fn live_note(&mut self, track: &str, pitch: u8, vel: u8, on: bool) {
+        self.live.push((track.to_string(), pitch, vel, on));
+    }
+
+    /// Silence everything immediately.
+    pub fn panic(&mut self) {
+        for t in self.tracks.iter_mut().flatten() {
+            t.pending_off.clear();
+            if let Some(i) = t.inst.as_mut() {
+                i.dev.reset();
+            }
+            for f in t.fx.iter_mut() {
+                f.dev.reset();
+            }
+        }
+    }
+
+    fn flush_notes(&mut self) {
+        for t in self.tracks.iter_mut().flatten() {
+            t.pending_off.clear();
+            if let Some(i) = t.inst.as_mut() {
+                i.dev.all_off();
+            }
+        }
+    }
+
+    pub fn meters(&self) -> Vec<(String, [f64; 2])> {
+        self.tracks.iter().flatten().map(|t| (t.id.clone(), t.peak)).collect()
+    }
+
+    fn load_audio(&mut self, path: &str) -> Option<Arc<AudioData>> {
+        if let Some(a) = self.audio.get(path) {
+            return a.clone();
+        }
+        let full = self.dir.join(path);
+        let loaded = crate::wav::read(&full).ok().map(|(frames, file_sr)| {
+            let frames = resample(&frames, file_sr as f64, self.sr);
+            Arc::new(AudioData { frames, sample_rate: self.sr })
+        });
+        self.audio.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
+    /// Forget cached audio so changed files are re-read.
+    pub fn clear_audio_cache(&mut self) {
+        self.audio.clear();
+    }
+
+    /// Reconcile the runtime graph with a new project snapshot. Devices that still exist keep
+    /// their state (reverb tails, envelopes), so edits during playback do not click.
+    pub fn sync(&mut self, project: Arc<Project>) {
+        if self.synced_rev == Some(project.revision) && Arc::ptr_eq(&self.project, &project) {
+            return;
+        }
+        let old_spt = self.samples_per_tick();
+        let tick = self.pos as f64 / old_spt;
+        let tempo_changed = (self.project.tempo - project.tempo).abs() > 1e-9;
+        self.project = project.clone();
+        self.synced_rev = Some(project.revision);
+        if tempo_changed {
+            self.pos = (tick * self.samples_per_tick()).round() as i64;
+            self.flush_notes();
+        }
+        let sr = self.sr;
+        let mut old: Vec<RtTrack> = self.tracks.drain(..).flatten().collect();
+        let index_of = |id: &str| project.tracks.iter().position(|t| t.id == id);
+        let master = project.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(0);
+        self.master = master;
+        let mut new_tracks: Vec<Option<RtTrack>> = Vec::with_capacity(project.tracks.len());
+        for (ti, pt) in project.tracks.iter().enumerate() {
+            let mut rt = match old.iter().position(|t| t.id == pt.id) {
+                Some(i) => old.swap_remove(i),
+                None => RtTrack {
+                    id: pt.id.clone(),
+                    inst: None,
+                    fx: vec![],
+                    buf: vec![[0.0; 2]; BLOCK],
+                    pre: vec![],
+                    is_key: false,
+                    input: vec![[0.0; 2]; BLOCK],
+                    pending_off: vec![],
+                    gain: [0.0; 2],
+                    gain_init: false,
+                    comp: [DelayLine::new(2), DelayLine::new(2)],
+                    comp_delay: 0,
+                    peak: [0.0; 2],
+                    out: None,
+                    sends: vec![],
+                },
+            };
+            // instrument
+            match &pt.instrument {
+                Some(d) => {
+                    let keep = rt.inst.as_ref().map(|i| i.id == d.id && i.kind == d.kind).unwrap_or(false);
+                    if !keep {
+                        let seed = hash_str(&d.id);
+                        rt.inst = create_instrument(&d.kind, sr, seed).map(|dev| RtInst { id: d.id.clone(), kind: d.kind.clone(), dev, sample: None });
+                        rt.pending_off.clear();
+                    }
+                    let sample = if d.sample != rt.inst.as_ref().and_then(|i| i.sample.clone()) {
+                        Some(d.sample.as_ref().and_then(|p| self.load_audio(p)))
+                    } else {
+                        None
+                    };
+                    if let Some(inst) = rt.inst.as_mut() {
+                        for (k, v) in &d.params {
+                            inst.dev.set_param(k, *v);
+                        }
+                        if let Some(s) = sample {
+                            inst.dev.set_sample(s);
+                            inst.sample = d.sample.clone();
+                        }
+                    }
+                }
+                None => rt.inst = None,
+            }
+            // effects
+            let mut old_fx: Vec<RtFx> = std::mem::take(&mut rt.fx);
+            for d in &pt.effects {
+                let mut fx = match old_fx.iter().position(|f| f.id == d.id && f.kind == d.kind) {
+                    Some(i) => old_fx.swap_remove(i),
+                    None => match create_effect(&d.kind, sr) {
+                        Some(dev) => RtFx { id: d.id.clone(), kind: d.kind.clone(), dev, bypass: false, key: None },
+                        None => continue,
+                    },
+                };
+                for (k, v) in &d.params {
+                    fx.dev.set_param(k, *v);
+                }
+                fx.bypass = d.bypass;
+                fx.key = d.sidechain.as_deref().and_then(index_of).filter(|k| *k != ti);
+                rt.fx.push(fx);
+            }
+            // routing
+            rt.out = if ti == master { None } else { Some(pt.output.as_deref().and_then(index_of).filter(|o| *o != ti).unwrap_or(master)) };
+            rt.sends = pt.sends.iter().filter_map(|s| index_of(&s.target).filter(|o| *o != ti).map(|i| (i, db_to_gain(s.gain_db)))).collect();
+            new_tracks.push(Some(rt));
+        }
+        self.tracks = new_tracks;
+        let keys: Vec<usize> = self.tracks.iter().flatten().flat_map(|t| t.fx.iter().filter_map(|f| f.key)).collect();
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            if let Some(t) = t {
+                t.is_key = keys.contains(&i);
+            }
+        }
+        self.compute_order();
+        self.compute_latency();
+    }
+
+    fn compute_order(&mut self) {
+        let n = self.tracks.len();
+        let mut edges: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut indeg = vec![0usize; n];
+        let add = |a: usize, b: usize, edges: &mut Vec<Vec<usize>>, indeg: &mut Vec<usize>| {
+            if a != b && !edges[a].contains(&b) {
+                edges[a].push(b);
+                indeg[b] += 1;
+            }
+        };
+        for (i, t) in self.tracks.iter().enumerate() {
+            let t = t.as_ref().unwrap();
+            if let Some(o) = t.out {
+                add(i, o, &mut edges, &mut indeg);
+            }
+            for (s, _) in &t.sends {
+                add(i, *s, &mut edges, &mut indeg);
+            }
+            for f in &t.fx {
+                if let Some(k) = f.key {
+                    add(k, i, &mut edges, &mut indeg);
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut ready: Vec<usize> = (0..n).filter(|i| indeg[*i] == 0).collect();
+        ready.reverse();
+        while let Some(i) = ready.pop() {
+            order.push(i);
+            for &b in &edges[i] {
+                indeg[b] -= 1;
+                if indeg[b] == 0 {
+                    ready.push(b);
+                }
+            }
+        }
+        if order.len() < n {
+            // routing cycle (e.g. mutual sidechain): process the rest in listed order
+            for i in 0..n {
+                if !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+        }
+        // the master is always last
+        order.retain(|i| *i != self.master);
+        order.push(self.master);
+        self.order = order;
+    }
+
+    fn compute_latency(&mut self) {
+        let n = self.tracks.len();
+        let mut max_in = vec![0usize; n];
+        let mut acc = vec![0usize; n];
+        for &i in &self.order {
+            let t = self.tracks[i].as_ref().unwrap();
+            let lat: usize = t.fx.iter().filter(|f| !f.bypass).map(|f| f.dev.latency()).sum::<usize>() + t.inst.as_ref().map(|i| i.dev.latency()).unwrap_or(0);
+            acc[i] = lat + max_in[i];
+            if let Some(o) = t.out {
+                max_in[o] = max_in[o].max(acc[i]);
+            }
+        }
+        for i in 0..n {
+            let t = self.tracks[i].as_mut().unwrap();
+            let want = match t.out {
+                Some(o) => max_in[o].saturating_sub(acc[i]),
+                None => 0,
+            };
+            if want != t.comp_delay {
+                t.comp_delay = want;
+                t.comp = [DelayLine::new(want + 2), DelayLine::new(want + 2)];
+            }
+        }
+        self.total_latency = acc.get(self.master).copied().unwrap_or(0);
+    }
+
+    /// Render `out.len()` frames, advancing the transport if playing.
+    pub fn process(&mut self, out: &mut [Frame]) {
+        let mut done = 0;
+        while done < out.len() {
+            let mut n = (out.len() - done).min(BLOCK);
+            if self.playing {
+                if let Some((a, b)) = self.loop_range {
+                    let spt = self.samples_per_tick();
+                    let ls = (a as f64 * spt).round() as i64;
+                    let le = (b as f64 * spt).round() as i64;
+                    if le > ls {
+                        if self.pos >= le {
+                            self.pos = ls;
+                            self.flush_notes();
+                        }
+                        n = n.min((le - self.pos) as usize).max(1);
+                    }
+                }
+            }
+            self.block(&mut out[done..done + n]);
+            done += n;
+        }
+    }
+
+    fn block(&mut self, out: &mut [Frame]) {
+        let n = out.len();
+        let proj = self.project.clone();
+        let sr = self.sr;
+        let spt = self.samples_per_tick();
+        let s0 = self.pos;
+        let s1 = s0 + n as i64;
+        let tick0 = s0 as f64 / spt;
+        let any_solo = proj.tracks.iter().any(|t| t.solo && matches!(t.kind, TrackKind::Instrument | TrackKind::Audio));
+        for t in self.tracks.iter_mut().flatten() {
+            if t.input.len() < n {
+                t.input.resize(n, [0.0; 2]);
+            }
+            t.input[..n].iter_mut().for_each(|f| *f = [0.0; 2]);
+        }
+        let live = std::mem::take(&mut self.live);
+
+        for oi in 0..self.order.len() {
+            let i = self.order[oi];
+            let Some(pt) = proj.tracks.get(i) else { continue };
+            let Some(mut rt) = self.tracks[i].take() else { continue };
+            if rt.buf.len() < n {
+                rt.buf.resize(n, [0.0; 2]);
+            }
+
+            // ---- source
+            match pt.kind {
+                TrackKind::Instrument => {
+                    rt.buf[..n].iter_mut().for_each(|f| *f = [0.0; 2]);
+                    self.events.clear();
+                    for (tid, pitch, vel, on) in live.iter() {
+                        if *tid == pt.id {
+                            self.events.push(Ev { offset: 0, on: *on, pitch: *pitch, vel: *vel });
+                        }
+                    }
+                    // note-offs that fall in this block
+                    let mut k = 0;
+                    while k < rt.pending_off.len() {
+                        let (s, p) = rt.pending_off[k];
+                        if s < s1 {
+                            self.events.push(Ev { offset: (s - s0).max(0) as usize, on: false, pitch: p, vel: 0 });
+                            rt.pending_off.swap_remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                    if self.playing {
+                        collect_notes(pt, s0, s1, spt, &mut self.events, &mut rt.pending_off);
+                    }
+                    // offs before ons at the same offset so retriggers work
+                    self.events.sort_by(|a, b| a.offset.cmp(&b.offset).then(a.on.cmp(&b.on)));
+                    if let Some(inst) = rt.inst.as_mut() {
+                        if let Some(d) = pt.instrument.as_ref() {
+                            for lane in &pt.automation {
+                                if let Some(param) = lane.target.strip_prefix(d.id.as_str()).and_then(|r| r.strip_prefix(':')) {
+                                    if let Some(v) = lane.value_at(tick0) {
+                                        inst.dev.set_param(param, v);
+                                    }
+                                }
+                            }
+                        }
+                        let mut cur = 0;
+                        for ev in self.events.iter() {
+                            let off = ev.offset.min(n);
+                            if off > cur {
+                                inst.dev.process(&mut rt.buf[cur..off]);
+                                cur = off;
+                            }
+                            if ev.on {
+                                inst.dev.note_on(ev.pitch, ev.vel);
+                            } else {
+                                inst.dev.note_off(ev.pitch);
+                            }
+                        }
+                        if cur < n {
+                            inst.dev.process(&mut rt.buf[cur..n]);
+                        }
+                    }
+                }
+                TrackKind::Audio => {
+                    rt.buf[..n].iter_mut().for_each(|f| *f = [0.0; 2]);
+                    if self.playing {
+                        for clip in &pt.clips {
+                            let Some(a) = clip.audio.as_ref() else { continue };
+                            let cs = (clip.start as f64 * spt).round() as i64;
+                            let ce = ((clip.start + clip.length) as f64 * spt).round() as i64;
+                            if ce <= s0 || cs >= s1 {
+                                continue;
+                            }
+                            let Some(data) = self.load_audio(&a.path) else { continue };
+                            let rate = 2f64.powf(a.transpose / 12.0);
+                            let gain = db_to_gain(a.gain_db);
+                            let fade = (0.003 * sr) as i64;
+                            let table = sinc_table();
+                            for (j, f) in rt.buf[..n].iter_mut().enumerate() {
+                                let s = s0 + j as i64;
+                                if s < cs || s >= ce {
+                                    continue;
+                                }
+                                let p = (s - cs) as f64 * rate + a.offset * sr;
+                                if p >= data.frames.len() as f64 {
+                                    break;
+                                }
+                                let x = if rate == 1.0 && p.fract() == 0.0 { data.frames[p as usize] } else { table.read(&data.frames, p) };
+                                // short fades at the clip edges prevent clicks
+                                let edge = ((s - cs).min(ce - 1 - s) as f64 / fade.max(1) as f64).min(1.0);
+                                f[0] += x[0] * gain * edge;
+                                f[1] += x[1] * gain * edge;
+                            }
+                        }
+                    }
+                }
+                TrackKind::Bus | TrackKind::Master => {
+                    rt.buf[..n].copy_from_slice(&rt.input[..n]);
+                }
+            }
+
+            // ---- effects
+            for fx in rt.fx.iter_mut() {
+                if fx.bypass {
+                    continue;
+                }
+                for lane in &pt.automation {
+                    if let Some(param) = lane.target.strip_prefix(fx.id.as_str()).and_then(|r| r.strip_prefix(':')) {
+                        if let Some(v) = lane.value_at(tick0) {
+                            fx.dev.set_param(param, v);
+                        }
+                    }
+                }
+                let key = fx.key.and_then(|k| self.tracks.get(k)).and_then(|t| t.as_ref()).filter(|t| t.pre.len() >= n).map(|t| &t.pre[..n]);
+                let ctx = FxCtx { sr, tempo: proj.tempo, key };
+                fx.dev.process(&mut rt.buf[..n], &ctx);
+            }
+
+            if rt.is_key {
+                if rt.pre.len() < n {
+                    rt.pre.resize(n, [0.0; 2]);
+                }
+                rt.pre[..n].copy_from_slice(&rt.buf[..n]);
+            }
+
+            // ---- fader
+            let mut vol = pt.volume_db;
+            let mut pan = pt.pan;
+            for lane in &pt.automation {
+                if lane.target == "volume" {
+                    if let Some(v) = lane.value_at(tick0) {
+                        vol = v;
+                    }
+                } else if lane.target == "pan" {
+                    if let Some(v) = lane.value_at(tick0) {
+                        pan = v;
+                    }
+                }
+            }
+            let silent = pt.mute || (any_solo && !pt.solo && matches!(pt.kind, TrackKind::Instrument | TrackKind::Audio));
+            let g = if silent { 0.0 } else { db_to_gain(vol) };
+            let ang = (pan.clamp(-1.0, 1.0) + 1.0) * PI / 4.0;
+            let target = [g * ang.cos() * 2f64.sqrt(), g * ang.sin() * 2f64.sqrt()];
+            if !rt.gain_init {
+                rt.gain = target;
+                rt.gain_init = true;
+            }
+            let step = [(target[0] - rt.gain[0]) / n as f64, (target[1] - rt.gain[1]) / n as f64];
+            let mut gcur = rt.gain;
+            let mut peak = [0.0f64; 2];
+            let cd = rt.comp_delay;
+            for f in rt.buf[..n].iter_mut() {
+                gcur[0] += step[0];
+                gcur[1] += step[1];
+                let mut l = f[0] * gcur[0];
+                let mut r = f[1] * gcur[1];
+                if cd > 0 {
+                    rt.comp[0].write(l);
+                    rt.comp[1].write(r);
+                    l = rt.comp[0].read(cd + 1);
+                    r = rt.comp[1].read(cd + 1);
+                }
+                // flush denormals and guard against runaway values
+                if !l.is_finite() {
+                    l = 0.0;
+                }
+                if !r.is_finite() {
+                    r = 0.0;
+                }
+                *f = [l, r];
+                peak[0] = peak[0].max(l.abs());
+                peak[1] = peak[1].max(r.abs());
+            }
+            rt.gain = target;
+            rt.peak = peak;
+
+            // ---- routing
+            if let Some(o) = rt.out {
+                if let Some(Some(dest)) = self.tracks.get_mut(o) {
+                    for (d, s) in dest.input[..n].iter_mut().zip(rt.buf[..n].iter()) {
+                        d[0] += s[0];
+                        d[1] += s[1];
+                    }
+                }
+            }
+            for (o, sg) in rt.sends.iter() {
+                if let Some(Some(dest)) = self.tracks.get_mut(*o) {
+                    for (d, s) in dest.input[..n].iter_mut().zip(rt.buf[..n].iter()) {
+                        d[0] += s[0] * sg;
+                        d[1] += s[1] * sg;
+                    }
+                }
+            }
+            self.tracks[i] = Some(rt);
+        }
+
+        match self.tracks.get(self.master).and_then(|t| t.as_ref()) {
+            Some(m) => out.copy_from_slice(&m.buf[..n]),
+            None => out.iter_mut().for_each(|f| *f = [0.0; 2]),
+        }
+        if self.playing {
+            self.pos = s1;
+        }
+    }
+}
+
+/// Collect note-ons whose start sample falls in [s0, s1), and schedule their note-offs.
+fn collect_notes(track: &Track, s0: i64, s1: i64, spt: f64, events: &mut Vec<Ev>, pending: &mut Vec<(i64, u8)>) {
+    let t0 = s0 as f64 / spt;
+    let t1 = s1 as f64 / spt;
+    for clip in &track.clips {
+        if clip.notes.is_empty() || clip.length <= 0 {
+            continue;
+        }
+        let cs = clip.start;
+        let ce = clip.start + clip.length;
+        if (ce as f64) < t0 - 2.0 || (cs as f64) > t1 + 2.0 {
+            continue;
+        }
+        let loop_len = clip.loop_length.filter(|l| *l > 0).unwrap_or(clip.length);
+        let k0 = (((t0 - cs as f64) / loop_len as f64).floor() as i64 - 1).max(0);
+        let k1 = ((t1 - cs as f64) / loop_len as f64).floor() as i64;
+        for k in k0..=k1.max(k0) {
+            let base = cs + k * loop_len;
+            if base >= ce {
+                break;
+            }
+            let rel0 = (t0 - base as f64).floor() as i64 - 2;
+            let start_idx = clip.notes.partition_point(|nn| nn.start < rel0);
+            for note in &clip.notes[start_idx..] {
+                if note.start >= loop_len {
+                    break;
+                }
+                let abs = base + note.start;
+                if abs >= ce {
+                    break;
+                }
+                let son = (abs as f64 * spt).round() as i64;
+                if son >= s1 {
+                    break;
+                }
+                if son < s0 {
+                    continue;
+                }
+                let end = (abs + note.length.max(1)).min(ce);
+                let soff = ((end as f64 * spt).round() as i64).max(son + 1);
+                events.push(Ev { offset: (son - s0) as usize, on: true, pitch: note.pitch, vel: note.velocity.max(1) });
+                pending.push((soff, note.pitch));
+            }
+        }
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    // FNV-1a: stable across runs, so renders are deterministic
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}

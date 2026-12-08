@@ -1,0 +1,250 @@
+//! Shared server state and the live playback thread.
+
+use crate::engine::Engine;
+use crate::model::Project;
+use crate::store::{ApplyError, Store};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+pub enum Ctl {
+    Play,
+    Stop,
+    Seek(f64),
+    Loop(Option<(i64, i64)>),
+    Note { track: String, pitch: u8, vel: u8, on: bool },
+    Panic,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Transport {
+    pub playing: bool,
+    pub tick: f64,
+    pub loop_range: Option<(i64, i64)>,
+}
+
+pub struct App {
+    pub store: Mutex<Store>,
+    pub dir: PathBuf,
+    pub web_dir: PathBuf,
+    pub token: String,
+    /// JSON events for every connected client.
+    pub events: broadcast::Sender<String>,
+    /// Interleaved stereo f32 PCM chunks at the project sample rate.
+    pub audio: broadcast::Sender<Arc<Vec<u8>>>,
+    ctl: Mutex<mpsc::Sender<Ctl>>,
+    pub transport: Mutex<Transport>,
+    /// Clients currently receiving audio.
+    pub listeners: AtomicUsize,
+}
+
+impl App {
+    pub fn new(store: Store, web_dir: PathBuf, token: String) -> Arc<App> {
+        let (events, _) = broadcast::channel(512);
+        let (audio, _) = broadcast::channel(256);
+        let (tx, rx) = mpsc::channel();
+        let dir = store.dir.clone();
+        let app = Arc::new(App {
+            store: Mutex::new(store),
+            dir,
+            web_dir,
+            token,
+            events,
+            audio,
+            ctl: Mutex::new(tx),
+            transport: Mutex::new(Transport::default()),
+            listeners: AtomicUsize::new(0),
+        });
+        let a = app.clone();
+        std::thread::Builder::new().name("playback".into()).spawn(move || playback(a, rx)).expect("spawn playback thread");
+        app
+    }
+
+    pub fn project(&self) -> Arc<Project> {
+        self.store.lock().unwrap().project.clone()
+    }
+
+    pub fn send(&self, c: Ctl) {
+        let _ = self.ctl.lock().unwrap().send(c);
+    }
+
+    pub fn emit(&self, v: Value) {
+        let _ = self.events.send(v.to_string());
+    }
+
+    pub fn apply(&self, commands: &[Value], actor: &str, label: &str, dry_run: bool, expected: Option<u64>) -> Result<Value, ApplyError> {
+        let mut store = self.store.lock().unwrap();
+        let r = store.apply(commands, actor, label, dry_run, expected)?;
+        if !dry_run {
+            let item = store.history.last().cloned();
+            let (cu, cr) = (store.can_undo(), store.can_redo());
+            drop(store);
+            self.emit(json!({"type": "project", "revision": r["revision"], "history": item, "can_undo": cu, "can_redo": cr}));
+        }
+        Ok(r)
+    }
+
+    pub fn undo(&self, actor: &str, any: bool) -> Result<Value, String> {
+        let mut store = self.store.lock().unwrap();
+        let r = store.undo(actor, any)?;
+        let item = store.history.last().cloned();
+        let (cu, cr) = (store.can_undo(), store.can_redo());
+        drop(store);
+        self.emit(json!({"type": "project", "revision": r["revision"], "history": item, "can_undo": cu, "can_redo": cr}));
+        Ok(r)
+    }
+
+    pub fn redo(&self, actor: &str) -> Result<Value, String> {
+        let mut store = self.store.lock().unwrap();
+        let r = store.redo(actor)?;
+        let item = store.history.last().cloned();
+        let (cu, cr) = (store.can_undo(), store.can_redo());
+        drop(store);
+        self.emit(json!({"type": "project", "revision": r["revision"], "history": item, "can_undo": cu, "can_redo": cr}));
+        Ok(r)
+    }
+}
+
+const CHUNK: usize = 480; // 10 ms at 48 kHz
+
+/// Renders audio slightly ahead of real time and broadcasts it to listening clients.
+fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
+    let mut project = app.project();
+    let mut sr = project.sample_rate as f64;
+    let mut engine = Engine::new(sr, app.dir.clone());
+    engine.sync(project.clone());
+    let mut buf = vec![[0.0f64; 2]; CHUNK];
+    let mut clock = Instant::now();
+    let mut produced: u64 = 0;
+    let mut last_state = Instant::now();
+    let mut idle = true;
+    let mut peaks: std::collections::HashMap<String, [f64; 2]> = std::collections::HashMap::new();
+    let mut was_playing = false;
+    // keep rendering briefly after the last listener leaves or playback stops so tails finish
+    let mut quiet_since = Instant::now();
+
+    loop {
+        // control messages
+        loop {
+            match rx.try_recv() {
+                Ok(Ctl::Play) => engine.set_playing(true),
+                Ok(Ctl::Stop) => {
+                    if !engine.playing {
+                        engine.seek(0.0);
+                    }
+                    engine.set_playing(false);
+                }
+                Ok(Ctl::Seek(t)) => engine.seek(t.max(0.0)),
+                Ok(Ctl::Loop(r)) => engine.loop_range = r,
+                Ok(Ctl::Note { track, pitch, vel, on }) => {
+                    engine.live_note(&track, pitch, vel, on);
+                    quiet_since = Instant::now();
+                }
+                Ok(Ctl::Panic) => engine.panic(),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        // pick up project changes
+        let current = app.project();
+        if !Arc::ptr_eq(&current, &project) {
+            project = current;
+            if (project.sample_rate as f64 - sr).abs() > 0.5 {
+                sr = project.sample_rate as f64;
+                let (pos_tick, playing, lp) = (engine.position_ticks(), engine.playing, engine.loop_range);
+                engine = Engine::new(sr, app.dir.clone());
+                engine.sync(project.clone());
+                engine.seek(pos_tick);
+                engine.loop_range = lp;
+                engine.set_playing(playing);
+            } else {
+                engine.sync(project.clone());
+            }
+        }
+        // stop at the end of the song when not looping
+        if engine.playing && engine.loop_range.is_none() {
+            let end = project.length.max(project.content_end()) as f64;
+            if engine.position_ticks() >= end {
+                engine.set_playing(false);
+            }
+        }
+        if engine.playing || was_playing != engine.playing {
+            quiet_since = Instant::now();
+        }
+        was_playing = engine.playing;
+
+        let listeners = app.listeners.load(Ordering::Relaxed);
+        let active = listeners > 0 && (engine.playing || quiet_since.elapsed() < Duration::from_secs(12));
+        if !active {
+            if !idle {
+                idle = true;
+            }
+            publish_state(&app, &engine, &mut peaks, &mut last_state, true);
+            // with no listeners the transport still advances silently so agents can drive it
+            if engine.playing && listeners == 0 {
+                engine.process(&mut buf);
+                std::thread::sleep(Duration::from_secs_f64(CHUNK as f64 / sr));
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            continue;
+        }
+        if idle {
+            idle = false;
+            clock = Instant::now();
+            produced = 0;
+        }
+        // stay about 40 ms ahead of the wall clock; the browser adds its own jitter buffer
+        let target = ((clock.elapsed().as_secs_f64() + 0.04) * sr) as u64;
+        if produced >= target {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        if target - produced > (sr as u64) / 2 {
+            // fell badly behind (machine suspended, long sync): resynchronise instead of bursting
+            clock = Instant::now();
+            produced = 0;
+        }
+        engine.process(&mut buf);
+        produced += CHUNK as u64;
+        for (id, pk) in engine.meters() {
+            let e = peaks.entry(id).or_insert([0.0; 2]);
+            e[0] = e[0].max(pk[0]);
+            e[1] = e[1].max(pk[1]);
+        }
+        let mut bytes = Vec::with_capacity(CHUNK * 8);
+        for f in buf.iter() {
+            bytes.extend_from_slice(&(f[0] as f32).to_le_bytes());
+            bytes.extend_from_slice(&(f[1] as f32).to_le_bytes());
+        }
+        let _ = app.audio.send(Arc::new(bytes));
+        publish_state(&app, &engine, &mut peaks, &mut last_state, false);
+    }
+}
+
+fn publish_state(app: &Arc<App>, engine: &Engine, peaks: &mut std::collections::HashMap<String, [f64; 2]>, last: &mut Instant, idle: bool) {
+    let interval = if idle { Duration::from_millis(250) } else { Duration::from_millis(50) };
+    if last.elapsed() < interval {
+        return;
+    }
+    *last = Instant::now();
+    let tick = engine.position_ticks();
+    let changed = {
+        let mut t = app.transport.lock().unwrap();
+        let changed = t.playing != engine.playing || (t.tick - tick).abs() > 0.5 || t.loop_range != engine.loop_range;
+        t.playing = engine.playing;
+        t.tick = tick;
+        t.loop_range = engine.loop_range;
+        changed
+    };
+    if idle && !changed && peaks.is_empty() {
+        return;
+    }
+    let meters: serde_json::Map<String, Value> = peaks.drain().map(|(k, v)| (k, json!([(v[0] * 1000.0).round() / 1000.0, (v[1] * 1000.0).round() / 1000.0]))).collect();
+    app.emit(json!({"type": "transport", "playing": engine.playing, "tick": tick, "loop": engine.loop_range, "meters": meters, "sr": engine.sr}));
+}
