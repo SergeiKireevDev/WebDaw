@@ -1,13 +1,20 @@
 //! CLAP plugin hosting.
 //!
-//! Plugins are loaded in-process (no sandbox: a crashing plugin takes the server with it) and
-//! appear as device kinds named `clap:<plugin id>`. Their automatable parameters become ordinary
+//! Plugins appear as device kinds named `clap:<plugin id>`. Their automatable parameters become ordinary
 //! device params, so commands, automation, describe and the UI treat them like built-in devices.
 //!
 //! Scope: Linux `.clap` shared objects, 32-bit float processing, the main stereo (or mono) port
 //! pair, an optional second input port fed with the sidechain key, note events in the CLAP
 //! dialect, parameter events, latency reporting. Plugin state blobs and plugin GUIs are not
 //! supported; the project stores parameter values only.
+//!
+//! Isolation: when a host executable is configured (`use_sandbox`, which `daw serve` and
+//! `daw render` do by default), plugin code never runs in the server process. Each plugin file
+//! is scanned by a `daw plugin-scan` child and each device instance lives in its own
+//! `daw plugin-host` child, fed audio and events over a Unix socket. A plugin that crashes or
+//! hangs is bypassed (effects pass audio through, instruments go silent) and is started again
+//! the next time the transport is reset. Set DAW_CLAP_INPROCESS=1 to load plugins directly
+//! into the server instead (slightly faster, no protection).
 //!
 //! CLAP distinguishes a main thread from an audio thread. This host has no dedicated main
 //! thread: lifecycle calls happen on whichever thread syncs the engine, and `process` on a
@@ -60,6 +67,16 @@ unsafe impl Send for PluginInfo {}
 unsafe impl Sync for PluginInfo {}
 
 static CATALOG: OnceLock<Vec<PluginInfo>> = OnceLock::new();
+static HOST_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Run plugins in child processes of `exe` (the `daw` binary). Call before the first scan.
+pub fn use_sandbox(exe: PathBuf) {
+    let _ = HOST_EXE.set(exe);
+}
+
+pub fn sandboxed() -> bool {
+    HOST_EXE.get().is_some()
+}
 static EXTRA_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// Add directories to scan (e.g. `<project>/plugins`). Only effective before the first scan.
@@ -74,6 +91,9 @@ pub fn search_dirs() -> Vec<PathBuf> {
     }
     if let Some(extra) = EXTRA_DIRS.get() {
         dirs.extend(extra.iter().cloned());
+    }
+    if let Ok(p) = std::env::var("DAW_CLAP_DIRS") {
+        dirs.extend(p.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
     }
     if let Ok(home) = std::env::var("HOME") {
         dirs.push(Path::new(&home).join(".clap"));
@@ -131,7 +151,11 @@ fn scan() -> Vec<PluginInfo> {
         if !seen.insert(canon.clone()) {
             continue;
         }
-        match unsafe { scan_file(&canon) } {
+        let scanned = match HOST_EXE.get() {
+            Some(exe) => scan_in_child(exe, &canon),
+            None => unsafe { scan_file(&canon) },
+        };
+        match scanned {
             Ok(list) => {
                 for p in list {
                     if !out.iter().any(|o| o.kind == p.kind) {
@@ -473,6 +497,14 @@ unsafe fn read_ports(raw: &Raw, is_input: bool, fallback: usize) -> Vec<Port> {
 impl ClapInstance {
     pub fn new(kind: &str, sr: f64) -> Result<ClapInstance, String> {
         let info = find(kind).ok_or_else(|| format!("CLAP plugin {kind} is not installed"))?;
+        Self::from_info(info, sr)
+    }
+
+    fn from_info(info: &'static PluginInfo, sr: f64) -> Result<ClapInstance, String> {
+        let kind = info.kind;
+        if info.factory.is_null() {
+            return Err(format!("{kind} is only loaded in plugin host processes"));
+        }
         unsafe {
             let mut raw = Raw::create(info.factory, &info.id)?;
             let ins = read_ports(&raw, true, if info.spec.instrument { 0 } else { 1 });
@@ -503,8 +535,12 @@ impl ClapInstance {
             return;
         }
         self.sent[i] = v;
+        self.push_param_id(self.info.params[i].id, v);
+    }
+
+    fn push_param_id(&mut self, id: u32, v: f64) {
         let header = clap_event_header { size: std::mem::size_of::<clap_event_param_value>() as u32, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_: CLAP_EVENT_PARAM_VALUE, flags: 0 };
-        self.events.push(Ev { param: clap_event_param_value { header, param_id: self.info.params[i].id, cookie: ptr::null_mut(), note_id: -1, port_index: -1, channel: -1, key: -1, value: v } });
+        self.events.push(Ev { param: clap_event_param_value { header, param_id: id, cookie: ptr::null_mut(), note_id: -1, port_index: -1, channel: -1, key: -1, value: v } });
     }
 
     /// Run the plugin for `n` frames (n <= MAX_FRAMES). Inputs must already be in `self.ins`.
@@ -689,8 +725,12 @@ impl Effect for ClapInstance {
 }
 
 pub fn create_instrument(kind: &str, sr: f64) -> Option<Box<dyn Instrument>> {
-    if !find(kind)?.spec.instrument {
+    let info = find(kind)?;
+    if !info.spec.instrument {
         return None;
+    }
+    if let Some(exe) = HOST_EXE.get() {
+        return Some(Box::new(SandboxInstance::new(exe, info, sr)));
     }
     match ClapInstance::new(kind, sr) {
         Ok(i) => Some(Box::new(i)),
@@ -702,8 +742,12 @@ pub fn create_instrument(kind: &str, sr: f64) -> Option<Box<dyn Instrument>> {
 }
 
 pub fn create_effect(kind: &str, sr: f64) -> Option<Box<dyn Effect>> {
-    if find(kind)?.spec.instrument {
+    let info = find(kind)?;
+    if info.spec.instrument {
         return None;
+    }
+    if let Some(exe) = HOST_EXE.get() {
+        return Some(Box::new(SandboxInstance::new(exe, info, sr)));
     }
     match ClapInstance::new(kind, sr) {
         Ok(i) => Some(Box::new(i)),
@@ -711,5 +755,453 @@ pub fn create_effect(kind: &str, sr: f64) -> Option<Box<dyn Effect>> {
             eprintln!("clap: {e}");
             None
         }
+    }
+}
+
+// ------------------------------------------------------------------- sandbox
+
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SCAN_MARK: &str = "DAW-PLUGIN-SCAN:";
+const OP_PROCESS: u8 = 1;
+const OP_RESET: u8 = 2;
+const EV_NOTE_ON: u8 = 0;
+const EV_NOTE_OFF: u8 = 1;
+const EV_PARAM: u8 = 2;
+const EV_ALL_OFF: u8 = 3;
+const EV_TEMPO: u8 = 4;
+/// A plugin that takes longer than this for one block is treated as hung.
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_RESTARTS: u32 = 5;
+
+#[derive(Serialize, Deserialize)]
+struct ScanParam {
+    name: String,
+    id: u32,
+    min: f64,
+    max: f64,
+    default: f64,
+    options: Vec<String>,
+    desc: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScanPlugin {
+    kind: String,
+    name: String,
+    vendor: String,
+    instrument: bool,
+    desc: String,
+    params: Vec<ScanParam>,
+}
+
+fn child_command(exe: &Path) -> Command {
+    let mut c = Command::new(exe);
+    // children must load plugins themselves, never spawn their own children
+    c.env("DAW_CLAP_INPROCESS", "1").stdin(Stdio::null());
+    c
+}
+
+/// Read a plugin file's descriptors in a child process, so a plugin that crashes while being
+/// inspected only loses itself.
+fn scan_in_child(exe: &Path, file: &Path) -> Result<Vec<PluginInfo>, String> {
+    let out = child_command(exe).arg("plugin-scan").arg(file).stderr(Stdio::inherit()).output().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(line) = text.lines().rev().find_map(|l| l.strip_prefix(SCAN_MARK)) else {
+        return Err(format!("the scan process failed ({})", out.status));
+    };
+    let list: Vec<ScanPlugin> = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|sp| {
+            let kind = leak(sp.kind);
+            let mut params = Vec::new();
+            let mut specs = Vec::new();
+            for p in sp.params {
+                let name = leak(p.name);
+                params.push(ParamMap { name, id: p.id });
+                specs.push(ParamSpec { name, min: p.min, max: p.max, default: p.default, unit: "", options: p.options.into_iter().map(leak).collect(), desc: leak(p.desc) });
+            }
+            let spec: &'static DeviceSpec = Box::leak(Box::new(DeviceSpec { kind, instrument: sp.instrument, desc: leak(sp.desc), params: specs, presets: vec![] }));
+            PluginInfo { kind, name: sp.name, vendor: sp.vendor, path: file.to_path_buf(), spec, id: CString::new(kind.trim_start_matches("clap:")).unwrap_or_default(), factory: ptr::null(), params }
+        })
+        .collect())
+}
+
+/// `daw plugin-scan <file>`: print the plugins in one file as a JSON line.
+pub fn child_scan(file: &Path) -> Result<(), String> {
+    let list = unsafe { scan_file(file)? };
+    let out: Vec<ScanPlugin> = list
+        .iter()
+        .map(|p| ScanPlugin {
+            kind: p.kind.to_string(),
+            name: p.name.clone(),
+            vendor: p.vendor.clone(),
+            instrument: p.spec.instrument,
+            desc: p.spec.desc.to_string(),
+            params: p.spec.params.iter().zip(&p.params).map(|(s, m)| ScanParam { name: s.name.to_string(), id: m.id, min: s.min, max: s.max, default: s.default, options: s.options.iter().map(|o| o.to_string()).collect(), desc: s.desc.to_string() }).collect(),
+        })
+        .collect();
+    println!("\n{SCAN_MARK}{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_f64(r: &mut impl Read) -> std::io::Result<f64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(f64::from_le_bytes(b))
+}
+
+fn read_frames(r: &mut impl Read, n: usize, scratch: &mut Vec<u8>) -> std::io::Result<Vec<Frame>> {
+    scratch.resize(n * 8, 0);
+    r.read_exact(scratch)?;
+    Ok(scratch.chunks_exact(8).map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64, f32::from_le_bytes([c[4], c[5], c[6], c[7]]) as f64]).collect())
+}
+
+fn put_frames(out: &mut Vec<u8>, frames: &[Frame]) {
+    for f in frames {
+        out.extend_from_slice(&(f[0] as f32).to_le_bytes());
+        out.extend_from_slice(&(f[1] as f32).to_le_bytes());
+    }
+}
+
+/// `daw plugin-host <file> <kind> <sample rate> <socket>`: host one plugin instance and serve
+/// process requests until the parent goes away.
+pub fn child_host(file: &Path, kind: &str, sr: f64, socket: &Path) -> Result<(), String> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| format!("cannot reach the server: {e}"))?;
+    let created = unsafe { scan_file(file) }.and_then(|list| {
+        let list: &'static Vec<PluginInfo> = Box::leak(Box::new(list));
+        let info = list.iter().find(|p| p.kind == kind).ok_or_else(|| format!("{kind} is not in {}", file.display()))?;
+        ClapInstance::from_info(info, sr)
+    });
+    let mut inst = match created {
+        Ok(i) => i,
+        Err(e) => {
+            let mut msg = b"ER".to_vec();
+            msg.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            msg.extend_from_slice(e.as_bytes());
+            let _ = stream.write_all(&msg);
+            return Err(e);
+        }
+    };
+    let instrument = inst.info.spec.instrument;
+    let mut hello = b"OK".to_vec();
+    hello.extend_from_slice(&(inst.latency as u32).to_le_bytes());
+    stream.write_all(&hello).map_err(|e| e.to_string())?;
+    let mut scratch = Vec::new();
+    let mut reply = Vec::new();
+    let mut tempo = 120.0;
+    loop {
+        let mut op = [0u8; 1];
+        if stream.read_exact(&mut op).is_err() {
+            return Ok(()); // parent closed the socket
+        }
+        let io = |e: std::io::Error| e.to_string();
+        match op[0] {
+            OP_RESET => {
+                inst.do_reset();
+                stream.write_all(&[1]).map_err(io)?;
+            }
+            OP_PROCESS => {
+                let n = read_u32(&mut stream).map_err(io)? as usize;
+                let n_events = read_u32(&mut stream).map_err(io)?;
+                let flags = read_u32(&mut stream).map_err(io)?;
+                for _ in 0..n_events {
+                    let mut ty = [0u8; 1];
+                    stream.read_exact(&mut ty).map_err(io)?;
+                    let a = read_u32(&mut stream).map_err(io)?;
+                    let v = read_f64(&mut stream).map_err(io)?;
+                    match ty[0] {
+                        EV_NOTE_ON => Instrument::note_on(&mut inst, a as u8, v as u8),
+                        EV_NOTE_OFF => Instrument::note_off(&mut inst, a as u8),
+                        EV_PARAM => inst.push_param_id(a, v),
+                        EV_ALL_OFF => Instrument::all_off(&mut inst),
+                        EV_TEMPO => tempo = v,
+                        _ => {}
+                    }
+                }
+                if n > MAX_FRAMES {
+                    return Err("block too large".into());
+                }
+                let mut buf = if instrument { vec![[0.0; 2]; n] } else { read_frames(&mut stream, n, &mut scratch).map_err(io)? };
+                let key = if flags & 1 != 0 { Some(read_frames(&mut stream, n, &mut scratch).map_err(io)?) } else { None };
+                if instrument {
+                    inst.tempo = tempo;
+                    Instrument::process(&mut inst, &mut buf);
+                } else {
+                    Effect::process(&mut inst, &mut buf, &FxCtx { sr, tempo, key: key.as_deref() });
+                }
+                reply.clear();
+                reply.push(1);
+                put_frames(&mut reply, &buf);
+                stream.write_all(&reply).map_err(io)?;
+            }
+            _ => return Err("unknown request".into()),
+        }
+    }
+}
+
+struct Link {
+    child: Child,
+    stream: UnixStream,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A plugin instance living in a child process.
+pub struct SandboxInstance {
+    exe: PathBuf,
+    info: &'static PluginInfo,
+    sr: f64,
+    link: Option<Link>,
+    /// Current value of each param (NaN = never set), replayed when the plugin is restarted.
+    values: Vec<f64>,
+    index: HashMap<&'static str, usize>,
+    events: Vec<(u8, u32, f64)>,
+    latency: usize,
+    tempo: f64,
+    restarts: u32,
+    msg: Vec<u8>,
+    resp: Vec<u8>,
+}
+
+fn spawn_link(exe: &Path, info: &PluginInfo, sr: f64) -> Result<(Link, usize), String> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sock = std::env::temp_dir().join(format!("daw-plugin-{}-{n}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("cannot create {}: {e}", sock.display()))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let spawned = child_command(exe).arg("plugin-host").arg(&info.path).arg(info.kind).arg(sr.to_string()).arg(&sock).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&sock);
+            return Err(format!("cannot start the plugin host {}: {e}", exe.display()));
+        }
+    };
+    let started = Instant::now();
+    let accepted = loop {
+        match listener.accept() {
+            Ok((s, _)) => break Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    break Err(format!("the plugin host exited while loading ({status})"));
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    break Err("the plugin host did not start within 20 s".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let _ = std::fs::remove_file(&sock);
+    let stream = match accepted {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let mut link = Link { child, stream };
+    let io = |e: std::io::Error| format!("the plugin host stopped while loading: {e}");
+    link.stream.set_nonblocking(false).map_err(io)?;
+    link.stream.set_read_timeout(Some(Duration::from_secs(30))).map_err(io)?;
+    let mut tag = [0u8; 2];
+    link.stream.read_exact(&mut tag).map_err(io)?;
+    let n = read_u32(&mut link.stream).map_err(io)? as usize;
+    if &tag != b"OK" {
+        let mut text = vec![0u8; n.min(4096)];
+        link.stream.read_exact(&mut text).map_err(io)?;
+        return Err(String::from_utf8_lossy(&text).into_owned());
+    }
+    link.stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(io)?;
+    link.stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
+    Ok((link, n))
+}
+
+impl SandboxInstance {
+    fn new(exe: &Path, info: &'static PluginInfo, sr: f64) -> SandboxInstance {
+        let index = info.params.iter().enumerate().map(|(i, p)| (p.name, i)).collect();
+        let mut s = SandboxInstance { exe: exe.to_path_buf(), info, sr, link: None, values: vec![f64::NAN; info.params.len()], index, events: Vec::with_capacity(256), latency: 0, tempo: 120.0, restarts: 0, msg: Vec::new(), resp: Vec::new() };
+        s.start();
+        s
+    }
+
+    fn start(&mut self) {
+        match spawn_link(&self.exe, self.info, self.sr) {
+            Ok((link, latency)) => {
+                self.link = Some(link);
+                self.latency = latency;
+                // bring a fresh process up to the current parameter state
+                self.events.retain(|e| e.0 != EV_PARAM);
+                for (i, v) in self.values.iter().enumerate() {
+                    if !v.is_nan() {
+                        self.events.push((EV_PARAM, self.info.params[i].id, *v));
+                    }
+                }
+            }
+            Err(e) => eprintln!("clap: {}: {e}", self.info.kind),
+        }
+    }
+
+    fn fail(&mut self, why: &str) {
+        eprintln!("clap: {} {why}; it is bypassed until the transport is reset", self.info.kind);
+        self.link = None; // kills the child
+        self.events.clear();
+    }
+
+    fn set(&mut self, name: &str, v: f64) {
+        let Some(&i) = self.index.get(name) else { return };
+        if self.values[i] == v {
+            return;
+        }
+        self.values[i] = v;
+        self.events.push((EV_PARAM, self.info.params[i].id, v));
+    }
+
+    /// One request/response round trip. `input` is None for instruments. Returns false on failure.
+    fn exchange(&mut self, n: usize, input: Option<&[Frame]>, key: Option<&[Frame]>) -> bool {
+        let Some(link) = self.link.as_mut() else {
+            self.events.clear();
+            return false;
+        };
+        let msg = &mut self.msg;
+        msg.clear();
+        msg.push(OP_PROCESS);
+        msg.extend_from_slice(&(n as u32).to_le_bytes());
+        msg.extend_from_slice(&(self.events.len() as u32 + 1).to_le_bytes());
+        msg.extend_from_slice(&(key.is_some() as u32).to_le_bytes());
+        msg.push(EV_TEMPO);
+        msg.extend_from_slice(&0u32.to_le_bytes());
+        msg.extend_from_slice(&self.tempo.to_le_bytes());
+        for (ty, a, v) in self.events.drain(..) {
+            msg.push(ty);
+            msg.extend_from_slice(&a.to_le_bytes());
+            msg.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(x) = input {
+            put_frames(msg, x);
+        }
+        if let Some(k) = key {
+            put_frames(msg, k);
+        }
+        self.resp.resize(1 + n * 8, 0);
+        let ok = link.stream.write_all(msg).is_ok() && link.stream.read_exact(&mut self.resp).is_ok() && self.resp[0] == 1;
+        if !ok {
+            // give a dying process a moment to finish dying before calling it a hang
+            let mut hung = true;
+            for _ in 0..25 {
+                if !matches!(link.child.try_wait(), Ok(None)) {
+                    hung = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.fail(if hung { "stopped responding" } else { "crashed" });
+        }
+        ok
+    }
+
+    fn out_frame(&self, i: usize) -> Frame {
+        let c = &self.resp[1 + i * 8..9 + i * 8];
+        [f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64, f32::from_le_bytes([c[4], c[5], c[6], c[7]]) as f64]
+    }
+
+    fn do_reset(&mut self) {
+        if self.link.is_none() {
+            if self.restarts < MAX_RESTARTS {
+                self.restarts += 1;
+                self.start();
+            }
+            return;
+        }
+        self.events.retain(|e| e.0 == EV_PARAM);
+        let ok = {
+            let link = self.link.as_mut().unwrap();
+            let mut r = [0u8; 1];
+            link.stream.write_all(&[OP_RESET]).is_ok() && link.stream.read_exact(&mut r).is_ok()
+        };
+        if !ok {
+            self.fail("crashed");
+        }
+    }
+}
+
+impl Instrument for SandboxInstance {
+    fn set_param(&mut self, name: &str, v: f64) {
+        self.set(name, v);
+    }
+    fn note_on(&mut self, pitch: u8, vel: u8) {
+        self.events.push((EV_NOTE_ON, pitch as u32, vel as f64));
+    }
+    fn note_off(&mut self, pitch: u8) {
+        self.events.push((EV_NOTE_OFF, pitch as u32, 0.0));
+    }
+    fn all_off(&mut self) {
+        self.events.push((EV_ALL_OFF, 0, 0.0));
+    }
+    fn reset(&mut self) {
+        self.do_reset();
+    }
+    fn process(&mut self, out: &mut [Frame]) {
+        for chunk in out.chunks_mut(MAX_FRAMES) {
+            if self.exchange(chunk.len(), None, None) {
+                for (i, f) in chunk.iter_mut().enumerate() {
+                    let y = self.out_frame(i);
+                    f[0] += y[0];
+                    f[1] += y[1];
+                }
+            }
+        }
+    }
+    fn set_tempo(&mut self, bpm: f64) {
+        self.tempo = bpm;
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+}
+
+impl Effect for SandboxInstance {
+    fn set_param(&mut self, name: &str, v: f64) {
+        self.set(name, v);
+    }
+    fn process(&mut self, buf: &mut [Frame], ctx: &FxCtx) {
+        self.tempo = ctx.tempo;
+        let mut done = 0;
+        for chunk in buf.chunks_mut(MAX_FRAMES) {
+            let n = chunk.len();
+            let key = ctx.key.map(|k| &k[done..done + n]);
+            if self.exchange(n, Some(chunk), key) {
+                for (i, f) in chunk.iter_mut().enumerate() {
+                    *f = self.out_frame(i);
+                }
+            }
+            done += n;
+        }
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+    fn reset(&mut self) {
+        self.do_reset();
     }
 }

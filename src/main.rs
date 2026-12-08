@@ -91,7 +91,26 @@ fn main() {
     let args = parse_args();
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     let project = PathBuf::from(args.flags.get("project").cloned().unwrap_or_else(|| "projects/default".into()));
+    // plugin child processes: these load plugin code so the server never has to
+    if cmd == "plugin-scan" || cmd == "plugin-host" {
+        let result = match (cmd, &args.pos[1..]) {
+            ("plugin-scan", [file]) => daw::clap_host::child_scan(Path::new(file)),
+            ("plugin-host", [file, kind, sr, socket]) => daw::clap_host::child_host(Path::new(file), kind, sr.parse().unwrap_or(48000.0), Path::new(socket)),
+            _ => Err("internal command; not meant to be run by hand".to_string()),
+        };
+        if let Err(e) = result {
+            eprintln!("daw {cmd}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     daw::clap_host::add_search_dirs(vec![project.join("plugins")]);
+    std::env::set_var("DAW_CLAP_DIRS", project.join("plugins"));
+    if std::env::var("DAW_CLAP_INPROCESS").map(|v| v != "1").unwrap_or(true) {
+        if let Ok(exe) = std::env::current_exe() {
+            daw::clap_host::use_sandbox(exe);
+        }
+    }
     let result = match cmd {
         "serve" => serve(&args, &project),
         "mcp" => mcp_stdio(&args, &project),

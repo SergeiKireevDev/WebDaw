@@ -1,6 +1,8 @@
 //! Two tiny CLAP plugins used to test the DAW's plugin host against the real CLAP ABI:
 //!   dev.webdaw.test-gain  effect: gain, with a fixed 32-sample delay reported as latency
 //!   dev.webdaw.test-sine  instrument: one sine voice per held note
+//!   dev.webdaw.test-crash effect: passes audio through, and aborts the process when its
+//!                         "crash" parameter is above 0.5 (to test host crash isolation)
 #![allow(clippy::missing_safety_doc)]
 
 use clap_sys::entry::clap_plugin_entry;
@@ -19,6 +21,7 @@ use std::ptr;
 
 const GAIN_ID: &CStr = c"dev.webdaw.test-gain";
 const SINE_ID: &CStr = c"dev.webdaw.test-sine";
+const CRASH_ID: &CStr = c"dev.webdaw.test-crash";
 pub const DELAY: usize = 32;
 
 struct Sync<T>(T);
@@ -53,6 +56,19 @@ static SINE_DESC: Sync<clap_plugin_descriptor> = Sync(clap_plugin_descriptor {
     features: SINE_FEATURES.0.as_ptr(),
 });
 
+static CRASH_DESC: Sync<clap_plugin_descriptor> = Sync(clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: CRASH_ID.as_ptr(),
+    name: c"Test Crash".as_ptr(),
+    vendor: c"Web DAW".as_ptr(),
+    url: c"".as_ptr(),
+    manual_url: c"".as_ptr(),
+    support_url: c"".as_ptr(),
+    version: c"0.1.0".as_ptr(),
+    description: c"Passes audio through; aborts when crash > 0.5, for host tests".as_ptr(),
+    features: GAIN_FEATURES.0.as_ptr(),
+});
+
 #[derive(Clone, Copy)]
 struct Voice {
     key: i16,
@@ -63,6 +79,7 @@ struct Voice {
 struct Instance {
     plugin: clap_plugin,
     is_sine: bool,
+    is_crash: bool,
     sr: f64,
     /// gain plugin: linear gain; sine plugin: output level
     value: f64,
@@ -131,6 +148,9 @@ unsafe extern "C" fn process(p: *const clap_plugin, proc_: *const clap_process) 
     let i = inst(p);
     let pr = &*proc_;
     let n = pr.frames_count as usize;
+    if i.is_crash && i.value > 0.5 {
+        std::process::abort();
+    }
     let events = pr.in_events;
     let count = if events.is_null() { 0 } else { ((*events).size.unwrap())(events) };
     let mut next_event = 0u32;
@@ -168,6 +188,11 @@ unsafe extern "C" fn process(p: *const clap_plugin, proc_: *const clap_process) 
             *out_r.add(f) = y;
         } else {
             let x = [if in_l.is_null() { 0.0 } else { *in_l.add(f) }, if in_r.is_null() { 0.0 } else { *in_r.add(f) }];
+            if i.is_crash {
+                *out_l.add(f) = x[0];
+                *out_r.add(f) = x[1];
+                continue;
+            }
             let y = [i.delay[0][i.delay_pos], i.delay[1][i.delay_pos]];
             i.delay[0][i.delay_pos] = x[0];
             i.delay[1][i.delay_pos] = x[1];
@@ -195,7 +220,7 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
     if id == CLAP_EXT_NOTE_PORTS && i.is_sine {
         return &NOTE_PORTS as *const _ as *const c_void;
     }
-    if id == CLAP_EXT_LATENCY && !i.is_sine {
+    if id == CLAP_EXT_LATENCY && !i.is_sine && !i.is_crash {
         return &LATENCY as *const _ as *const c_void;
     }
     ptr::null()
@@ -226,11 +251,11 @@ unsafe extern "C" fn params_get_info(p: *const clap_plugin, index: u32, info: *m
     info.id = 1;
     info.flags = CLAP_PARAM_IS_AUTOMATABLE;
     info.cookie = ptr::null_mut();
-    write_str(&mut info.name, if i.is_sine { "Level" } else { "Gain" });
+    write_str(&mut info.name, if i.is_sine { "Level" } else if i.is_crash { "Crash" } else { "Gain" });
     write_str(&mut info.module, "");
     info.min_value = 0.0;
-    info.max_value = if i.is_sine { 1.0 } else { 4.0 };
-    info.default_value = if i.is_sine { 0.5 } else { 1.0 };
+    info.max_value = if i.is_sine || i.is_crash { 1.0 } else { 4.0 };
+    info.default_value = if i.is_crash { 0.0 } else if i.is_sine { 0.5 } else { 1.0 };
     true
 }
 
@@ -334,23 +359,27 @@ static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_ge
 // ------------------------------------------------------------------ factory
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    2
+    3
 }
 
 unsafe extern "C" fn factory_descriptor(_f: *const clap_plugin_factory, index: u32) -> *const clap_plugin_descriptor {
     match index {
         0 => &GAIN_DESC.0,
         1 => &SINE_DESC.0,
+        2 => &CRASH_DESC.0,
         _ => ptr::null(),
     }
 }
 
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, _host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = CStr::from_ptr(id);
+    let is_crash = id == CRASH_ID;
     let (is_sine, desc) = if id == GAIN_ID {
         (false, &GAIN_DESC.0 as *const _)
     } else if id == SINE_ID {
         (true, &SINE_DESC.0 as *const _)
+    } else if is_crash {
+        (false, &CRASH_DESC.0 as *const _)
     } else {
         return ptr::null();
     };
@@ -370,8 +399,9 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, _host: *cons
             on_main_thread: Some(on_main_thread),
         },
         is_sine,
+        is_crash,
         sr: 48000.0,
-        value: if is_sine { 0.5 } else { 1.0 },
+        value: if is_crash { 0.0 } else if is_sine { 0.5 } else { 1.0 },
         delay: [[0.0; DELAY]; 2],
         delay_pos: 0,
         voices: Vec::with_capacity(32),

@@ -232,6 +232,14 @@ Durations are "1/8", "1/16t" (triplet), "1/4." (dotted), "2b" (bars), or a numbe
 Pitches are note names with C4 = MIDI 60 ("C#3", "Bb2"), MIDI numbers, or drum names
 (kick, snare, clap, hat, ohat, tomlo, tommid, tomhi, crash, ride, rim, cowbell).
 
+Audio: audio tracks hold clips that reference WAV files inside the project folder
+(add_audio_clip; upload with POST /api/upload). set_clip adjusts gain, offset, transpose
+(resampling), stretch (length change with pitch kept) and fades; split_clip cuts a clip and
+set_clip muted silences one piece, which is how takes are comped.
+
+Plugins: CLAP plugins found in $CLAP_PATH, ~/.clap, /usr/lib/clap or <project>/plugins appear
+as device kinds "clap:<plugin id>" with their parameters; use them like built-in devices.
+
 Workflow: get_project -> apply a batch of commands (one undo step; all or nothing) ->
 render and analyze to hear the result -> adjust. Use dry_run to validate a batch first.
 "#;
