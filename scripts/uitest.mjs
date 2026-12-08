@@ -14,6 +14,8 @@ const port = 9300 + Math.floor(Math.random() * 500);
 const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, '--no-sandbox', '--window-size=1500,950', '--autoplay-policy=no-user-gesture-required', '--mute-audio', `--user-data-dir=/tmp/daw-uitest-${port}`, 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
+let created = null;
+let cleanup = async () => {};
 const problems = [];
 
 try {
@@ -48,6 +50,7 @@ try {
   await sleep(1800);
   const state = () => evaluate(`fetch('/api/project', { headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token') } }).then((r) => r.json())`);
 
+  cleanup = async () => { if (created) await evaluate(`fetch('/api/commands', { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token'), 'Content-Type': 'application/json' }, body: JSON.stringify({ actor: 'uitest', label: 'remove test track', commands: [{ cmd: 'remove_track', track: ${JSON.stringify(created)} }] }) }).then((r) => r.status)`); created = null; };
   let p = (await state()).project;
   check('page loads with the project', !!p && (await evaluate(`document.querySelectorAll('.th').length`)) === p.tracks.length, `${p.tracks.length} tracks`);
   check('token is removed from the address bar', !(await evaluate('location.href')).includes('token='));
@@ -59,6 +62,9 @@ try {
   let p2 = (await state()).project;
   check('“+ Synth” adds a track', p2.tracks.length === p.tracks.length + 1);
   const newTrack = p2.tracks[p2.tracks.length - 2];
+  if (p2.tracks.length === p.tracks.length + 1) created = newTrack.id;
+  // the new lane may be below the fold in a large project: scroll it into view first
+  await evaluate(`(() => { const a = document.querySelector('#arrange'); a.scrollTop = a.scrollHeight; })()`); await sleep(150);
   const tl = await rect('#timeline');
   const rowY = tl.y + 24 + (p2.tracks.length - 2) * 56 + 28;
   // double-click its lane to create a clip
@@ -83,13 +89,14 @@ try {
   }
   await shot('2-piano-roll');
 
-  // drag the clip two bars later on the timeline
-  const ppb = await evaluate(`(() => { const c = document.querySelector('#timeline'); return c ? 1 : 0; })()`);
+  // drag the clip later on the timeline, grabbing it wherever the current zoom puts it
+  const view = await evaluate(`({ ppb: window.__daw.view.ppb, scrollX: window.__daw.view.scrollX })`);
   const start0 = p2.tracks.find((t) => t.id === newTrack.id).clips[0].start;
-  await drag(tl.x + 30, rowY, tl.x + 30 + 200, rowY); await sleep(500);
+  const clipX = tl.x + start0 / 960 * view.ppb - view.scrollX + 5;
+  await drag(clipX, rowY, clipX + 200, rowY); await sleep(500);
   p2 = (await state()).project;
   const start1 = p2.tracks.find((t) => t.id === newTrack.id).clips[0].start;
-  check('dragging a clip moves it', start1 > start0 && ppb === 1, `${start0} → ${start1} ticks`);
+  check('dragging a clip moves it', start1 > start0, `${start0} → ${start1} ticks`);
 
   // devices tab: sliders render and a change is committed
   await evaluate(`document.querySelector('[data-tab="devices"]').click()`); await sleep(300);
@@ -125,13 +132,12 @@ try {
   await shot('5-playing');
   await evaluate(`document.querySelector('#stop').click()`); await sleep(400);
 
-  // clean up what the test created
-  await evaluate(`fetch('/api/commands', { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token'), 'Content-Type': 'application/json' }, body: JSON.stringify({ actor: 'uitest', label: 'remove test track', commands: [{ cmd: 'remove_track', track: ${JSON.stringify(newTrack.id)} }] }) })`);
-  await sleep(300);
+  await cleanup(); await sleep(300);
   check('no JavaScript errors', problems.length === 0, problems.slice(0, 5).join(' | '));
   ws.close();
 } catch (e) {
   console.log('FAIL test run aborted — ' + e.message); failed = true;
+  try { await cleanup(); } catch {}
   if (problems.length) console.log(problems.slice(0, 8).join('\n'));
 } finally {
   chrome.kill();

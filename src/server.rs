@@ -131,7 +131,7 @@ async fn get_describe(Query(q): Query<HashMap<String, String>>) -> Response {
 }
 
 async fn get_devices() -> Response {
-    Json(json!({"devices": devices::registry(), "commands": command_docs()})).into_response()
+    Json(json!({"devices": devices::all(), "commands": command_docs()})).into_response()
 }
 
 async fn get_history(State(app): S) -> Response {

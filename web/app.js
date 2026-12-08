@@ -16,6 +16,8 @@ const S = {
   meters: {}, ws: null, audio: null, sliderBusy: false, tab: 'roll', lastDevKey: '', lastHeadKey: '',
 };
 
+window.__daw = S; // handle for tests and debugging in the console
+
 // ------------------------------------------------------------------ helpers
 function toast(html, cls = '', ms = 4500) {
   const d = document.createElement('div');

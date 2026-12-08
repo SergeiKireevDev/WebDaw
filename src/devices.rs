@@ -47,7 +47,15 @@ pub fn registry() -> &'static Vec<DeviceSpec> {
 }
 
 pub fn spec(kind: &str) -> Option<&'static DeviceSpec> {
+    if kind.starts_with("clap:") {
+        return crate::clap_host::spec(kind);
+    }
     registry().iter().find(|d| d.kind == kind)
+}
+
+/// Built-in devices followed by the CLAP plugins found on this machine.
+pub fn all() -> Vec<&'static DeviceSpec> {
+    registry().iter().chain(crate::clap_host::plugins().iter().map(|p| p.spec)).collect()
 }
 
 fn build() -> Vec<DeviceSpec> {
@@ -356,5 +364,5 @@ pub fn fmt_num(v: f64) -> String {
 }
 
 pub fn kinds() -> Vec<&'static str> {
-    registry().iter().map(|d| d.kind).collect()
+    all().iter().map(|d| d.kind).collect()
 }

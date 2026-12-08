@@ -265,7 +265,7 @@ fn make_device(p: &Project, track_id: &str, kind: &str, o: &Map<String, Value>) 
         let hint = suggest(kind, kinds.iter()).map(|s| format!("; did you mean \"{s}\"")).unwrap_or_default();
         format!("unknown device kind \"{kind}\"{hint}. Kinds: {}", kinds.join(", "))
     })?;
-    let mut d = Device { id: unique_id(&format!("{track_id}/{kind}"), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
+    let mut d = Device { id: unique_id(&format!("{track_id}/{}", if kind.starts_with("clap:") { crate::clap_host::short_name(kind) } else { kind.to_string() }), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
     apply_device_fields(p, &mut d, o)?;
     Ok(d)
 }
@@ -546,14 +546,14 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             }
             if kind == TrackKind::Instrument {
                 let ik = opt_str(o, "instrument")?.unwrap_or("synth");
-                let spec = devices::spec(ik).filter(|s| s.instrument).ok_or_else(|| format!("\"{ik}\" is not an instrument; use synth, drums or sampler"))?;
+                let spec = devices::spec(ik).filter(|s| s.instrument).ok_or_else(|| format!("\"{ik}\" is not an instrument; use synth, drums, sampler or an installed clap:<id> instrument"))?;
                 let mut sub = Map::new();
                 for k in ["preset", "params"] {
                     if let Some(v) = o.get(k) {
                         sub.insert(k.to_string(), v.clone());
                     }
                 }
-                let mut d = Device { id: format!("{id}/{}", spec.kind), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
+                let mut d = Device { id: format!("{id}/{}", if ik.starts_with("clap:") { crate::clap_host::short_name(ik) } else { ik.to_string() }), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
                 apply_device_fields(p, &mut d, &sub)?;
                 t.instrument = Some(d);
             } else if o.contains_key("instrument") || o.contains_key("preset") || o.contains_key("params") {

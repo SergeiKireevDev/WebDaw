@@ -247,6 +247,7 @@ impl Engine {
                         None
                     };
                     if let Some(inst) = rt.inst.as_mut() {
+                        inst.dev.set_tempo(project.tempo);
                         for (k, v) in &d.params {
                             inst.dev.set_param(k, *v);
                         }

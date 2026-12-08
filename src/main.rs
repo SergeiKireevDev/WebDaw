@@ -91,6 +91,7 @@ fn main() {
     let args = parse_args();
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     let project = PathBuf::from(args.flags.get("project").cloned().unwrap_or_else(|| "projects/default".into()));
+    daw::clap_host::add_search_dirs(vec![project.join("plugins")]);
     let result = match cmd {
         "serve" => serve(&args, &project),
         "mcp" => mcp_stdio(&args, &project),

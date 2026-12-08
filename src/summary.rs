@@ -169,14 +169,14 @@ pub fn describe(topic: &str) -> Result<String, String> {
             s.push_str(&format!("  {} - {}\n", d.cmd, d.desc));
         }
         s.push_str("\nDevices (describe device:<kind> for params and presets):\n");
-        for d in devices::registry() {
+        for d in devices::all() {
             s.push_str(&format!("  {} [{}] - {}\n", d.kind, if d.instrument { "instrument" } else { "effect" }, d.desc));
         }
         return Ok(s);
     }
     if topic == "devices" {
         let mut s = String::new();
-        for d in devices::registry() {
+        for d in devices::all() {
             let presets: Vec<&str> = d.presets.iter().map(|p| p.0).collect();
             s.push_str(&format!("{} [{}] - {}{}\n", d.kind, if d.instrument { "instrument" } else { "effect" }, d.desc, if presets.is_empty() { String::new() } else { format!(" Presets: {}.", presets.join(", ")) }));
         }

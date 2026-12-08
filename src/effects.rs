@@ -22,6 +22,9 @@ pub trait Effect: Send + Sync {
 }
 
 pub fn create_effect(kind: &str, sr: f64) -> Option<Box<dyn Effect>> {
+    if kind.starts_with("clap:") {
+        return crate::clap_host::create_effect(kind, sr);
+    }
     Some(match kind {
         "eq" => Box::new(Eq::new(sr)),
         "compressor" => Box::new(Compressor::new(sr)),

@@ -21,6 +21,8 @@ pub trait Instrument: Send + Sync {
     /// Add output into `out`.
     fn process(&mut self, out: &mut [Frame]);
     fn set_sample(&mut self, _sample: Option<Arc<AudioData>>) {}
+    /// Project tempo, for devices that sync to it.
+    fn set_tempo(&mut self, _bpm: f64) {}
     /// Output delay in samples, reported for latency compensation.
     fn latency(&self) -> usize {
         0
@@ -32,6 +34,7 @@ pub fn create_instrument(kind: &str, sr: f64, seed: u64) -> Option<Box<dyn Instr
         "synth" => Some(Box::new(Synth::new(sr, seed))),
         "drums" => Some(Box::new(Drums::new(sr, seed))),
         "sampler" => Some(Box::new(Sampler::new(sr))),
+        k if k.starts_with("clap:") => crate::clap_host::create_instrument(k, sr),
         _ => None,
     }
 }
