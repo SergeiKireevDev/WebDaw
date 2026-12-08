@@ -13,6 +13,7 @@
   <button id="play" class="btn primary" title="Play / stop (Space)">▶</button>
   <button id="stop" class="btn" title="Stop; press again to return to the start">■</button>
   <button id="loop" class="btn" title="Loop the selected clip, or the whole song">⟲</button>
+  <button id="rec" class="btn" title="Record the microphone onto the selected audio track">●</button>
   <div id="pos" class="readout" title="Position (bar.beat)">1.1</div>
   <label class="field">BPM <input id="tempo" type="number" min="20" max="400" step="1"></label>
   <label class="field">Bars <input id="bars" type="number" min="1" max="999" step="1"></label>
@@ -41,8 +42,9 @@
   </div>
   <section id="bottom">
     <nav id="tabs">
-      <button data-tab="roll" class="active">Piano roll</button>
+      <button data-tab="roll" class="active">Clip</button>
       <button data-tab="devices">Devices</button>
+      <button data-tab="auto">Automation</button>
       <button data-tab="history">History</button>
       <button data-tab="agents">Agents</button>
     </nav>
@@ -53,6 +55,16 @@
         <span class="hint">Click to add · drag to move · right edge to resize · right-click to delete · wheel over a note changes velocity</span>
       </div>
       <div id="roll-wrap"><canvas id="roll"></canvas></div>
+      <div id="clip-panel" class="hidden"></div>
+    </div>
+    <div id="tab-auto" class="tab">
+      <div id="auto-bar"><label class="field">Lane <select id="auto-target"></select></label>
+        <button id="auto-clear" class="btn small">Clear lane</button>
+        <span id="auto-read" class="dim"></span>
+        <span class="grow"></span>
+        <span class="hint">Click to add a point · drag to move · right-click to delete · Shift+click adds a step that holds its value</span>
+      </div>
+      <div id="auto-wrap"><canvas id="auto"></canvas></div>
     </div>
     <div id="tab-devices" class="tab"></div>
     <div id="tab-history" class="tab"></div>

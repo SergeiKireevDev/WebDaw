@@ -11,10 +11,10 @@ const candidates = [process.env.CHROME, `${homedir()}/.cache/ms-playwright/chrom
 const chromePath = candidates.find((p) => existsSync(p));
 if (!chromePath) { console.error('no Chromium found; set CHROME=/path/to/chrome'); process.exit(2); }
 const port = 9300 + Math.floor(Math.random() * 500);
-const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, '--no-sandbox', '--window-size=1500,950', '--autoplay-policy=no-user-gesture-required', '--mute-audio', `--user-data-dir=/tmp/daw-uitest-${port}`, 'about:blank'], { stdio: 'ignore' });
+const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, '--no-sandbox', '--window-size=1500,950', '--autoplay-policy=no-user-gesture-required', '--mute-audio', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--user-data-dir=/tmp/daw-uitest-${port}`, 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
-let created = null;
+const created = [];
 let cleanup = async () => {};
 const problems = [];
 
@@ -50,7 +50,8 @@ try {
   await sleep(1800);
   const state = () => evaluate(`fetch('/api/project', { headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token') } }).then((r) => r.json())`);
 
-  cleanup = async () => { if (created) await evaluate(`fetch('/api/commands', { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token'), 'Content-Type': 'application/json' }, body: JSON.stringify({ actor: 'uitest', label: 'remove test track', commands: [{ cmd: 'remove_track', track: ${JSON.stringify(created)} }] }) }).then((r) => r.status)`); created = null; };
+  const post = (path, body) => evaluate(`fetch(${JSON.stringify(path)}, { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token'), 'Content-Type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(body))} }).then((r) => r.status)`);
+  cleanup = async () => { while (created.length) await post('/api/commands', { actor: 'uitest', label: 'remove test track', commands: [{ cmd: 'remove_track', track: created.pop() }] }); };
   let p = (await state()).project;
   check('page loads with the project', !!p && (await evaluate(`document.querySelectorAll('.th').length`)) === p.tracks.length, `${p.tracks.length} tracks`);
   check('token is removed from the address bar', !(await evaluate('location.href')).includes('token='));
@@ -62,7 +63,7 @@ try {
   let p2 = (await state()).project;
   check('“+ Synth” adds a track', p2.tracks.length === p.tracks.length + 1);
   const newTrack = p2.tracks[p2.tracks.length - 2];
-  if (p2.tracks.length === p.tracks.length + 1) created = newTrack.id;
+  if (p2.tracks.length === p.tracks.length + 1) created.push(newTrack.id);
   // the new lane may be below the fold in a large project: scroll it into view first
   await evaluate(`(() => { const a = document.querySelector('#arrange'); a.scrollTop = a.scrollHeight; })()`); await sleep(150);
   const tl = await rect('#timeline');
@@ -131,6 +132,55 @@ try {
   check('meters move during playback', meters);
   await shot('5-playing');
   await evaluate(`document.querySelector('#stop').click()`); await sleep(400);
+
+  // automation tab: click twice to draw a volume ramp on the test track, then drag a point
+  await evaluate(`document.querySelector('[data-tab="auto"]').click()`); await sleep(300);
+  const au = await rect('#auto');
+  await click(au.x + 200, au.y + au.h / 2); await sleep(450);
+  await click(au.x + 520, au.y + 30); await sleep(450);
+  const lane = async () => (await state()).project.tracks.find((t) => t.id === newTrack.id).automation.find((l) => l.target === 'volume');
+  let ln = await lane();
+  check('clicking the automation lane adds points', !!ln && ln.points.length === 2, ln ? JSON.stringify(ln.points.map((q) => [q.time, q.value])) : 'no lane');
+  if (ln) {
+    const v0 = ln.points[0].value;
+    // points snap to the beat, so find where the first one was actually drawn
+    const proj = (await state()).project;
+    const end = Math.max(proj.length, ...proj.tracks.flatMap((t) => t.clips.map((c) => c.start + c.length)));
+    const px = au.x + 44 + ln.points[0].time / end * (au.w - 56);
+    await drag(px, au.y + au.h / 2, px, au.y + au.h - 30); await sleep(450);
+    ln = await lane();
+    check('dragging an automation point changes its value', ln.points[0].value < v0 - 5, `${v0} → ${ln.points[0].value} dB`);
+  }
+  await shot('6-automation');
+
+  // recording: Chromium's fake microphone (a beeping tone) onto a new audio track
+  await evaluate(`document.querySelector('[data-add="audio"]').click()`); await sleep(500);
+  p2 = (await state()).project;
+  const audioTrack = p2.tracks[p2.tracks.length - 2];
+  check('“+ Audio” adds an audio track', audioTrack.kind === 'audio');
+  if (audioTrack.kind === 'audio') created.push(audioTrack.id);
+  await evaluate(`document.querySelector('#rec').click()`); await sleep(3000);
+  check('record button arms and the transport runs', await evaluate(`document.querySelector('#rec').classList.contains('on') && window.__daw.transport.playing`));
+  await evaluate(`document.querySelector('#rec').click()`); await sleep(1800);
+  p2 = (await state()).project;
+  const take = p2.tracks.find((t) => t.id === audioTrack.id).clips[0];
+  check('stopping the recording places the take on the track', !!take && /take-.*\.wav$/.test(take.audio.path), take ? `${take.audio.path}, ${take.length} ticks` : 'no clip');
+  if (take) {
+    await sleep(500);
+    const pk = await evaluate(`(() => { const p = window.__daw.peaks[${JSON.stringify(take.audio.path)}]; return p && p.peaks ? { seconds: p.seconds, max: Math.max(...p.peaks) } : null; })()`);
+    check('the take has signal and a waveform overview', !!pk && pk.seconds > 1 && pk.max > 0.01, JSON.stringify(pk));
+    check('the audio clip inspector is shown', await evaluate(`document.querySelector('#clip-panel').offsetParent !== null && document.querySelectorAll('#clip-panel input[type=range]').length === 6`));
+    await post('/api/transport', { action: 'seek', position: (take.start + 480) / 960 }); await sleep(500);
+    await evaluate(`document.querySelector('#clip-panel [data-a="split"]').click()`); await sleep(500);
+    p2 = (await state()).project;
+    const parts = p2.tracks.find((t) => t.id === audioTrack.id).clips;
+    check('“Split at playhead” cuts the take in two', parts.length === 2 && parts[1].audio.offset > 0, parts.map((c) => `${c.start}+${c.length}`).join(', '));
+    await evaluate(`document.querySelector('#clip-panel [data-a="mute"]').click()`); await sleep(400);
+    p2 = (await state()).project;
+    check('“Mute” mutes the selected clip', p2.tracks.find((t) => t.id === audioTrack.id).clips.some((c) => c.muted));
+    await evaluate(`(() => { const a = document.querySelector('#arrange'); a.scrollTop = a.scrollHeight; })()`); await sleep(200);
+    await shot('7-audio-clip');
+  }
 
   await cleanup(); await sleep(300);
   check('no JavaScript errors', problems.length === 0, problems.slice(0, 5).join(' | '));
