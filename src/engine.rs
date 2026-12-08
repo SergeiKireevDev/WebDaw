@@ -181,6 +181,21 @@ impl Engine {
         loaded
     }
 
+    /// Audio for a clip: the file at the engine rate, time-stretched if the clip asks for it.
+    fn load_clip_audio(&mut self, path: &str, stretch: f64) -> Option<Arc<AudioData>> {
+        let base = self.load_audio(path)?;
+        if (stretch - 1.0).abs() < 1e-9 {
+            return Some(base);
+        }
+        let key = audio_key(path, stretch);
+        if let Some(a) = self.audio.get(&key) {
+            return a.clone();
+        }
+        let data = Arc::new(AudioData { frames: crate::dsp::time_stretch(&base.frames, stretch, self.sr), sample_rate: self.sr });
+        self.audio.insert(key, Some(data.clone()));
+        Some(data)
+    }
+
     /// Forget cached audio so changed files are re-read.
     pub fn clear_audio_cache(&mut self) {
         self.audio.clear();
@@ -282,9 +297,9 @@ impl Engine {
             new_tracks.push(Some(rt));
         }
         // decode audio now so the audio thread never touches the disk mid-block
-        let paths: Vec<String> = project.tracks.iter().flat_map(|t| t.clips.iter().filter_map(|c| c.audio.as_ref().map(|a| a.path.clone()))).collect();
-        for p in paths {
-            self.load_audio(&p);
+        let paths: Vec<(String, f64)> = project.tracks.iter().flat_map(|t| t.clips.iter().filter_map(|c| c.audio.as_ref().map(|a| (a.path.clone(), a.stretch)))).collect();
+        for (p, stretch) in paths {
+            self.load_clip_audio(&p, stretch);
         }
         self.tracks = new_tracks;
         self.compute_solo(&project);
@@ -615,28 +630,40 @@ fn process_block(rt: &mut RtTrack, pt: &Track, ctx: &BlockCtx, o: usize, n: usiz
             if ctx.playing {
                 for clip in &pt.clips {
                     let Some(a) = clip.audio.as_ref() else { continue };
+                    if clip.muted {
+                        continue;
+                    }
                     let cs = (clip.start as f64 * spt).round() as i64;
                     let ce = ((clip.start + clip.length) as f64 * spt).round() as i64;
                     if ce <= s0 || cs >= s1 {
                         continue;
                     }
-                    let Some(Some(data)) = ctx.audio.get(&a.path) else { continue };
+                    let stretched = (a.stretch - 1.0).abs() > 1e-9;
+                    let found = if stretched { ctx.audio.get(&audio_key(&a.path, a.stretch)) } else { ctx.audio.get(&a.path) };
+                    let Some(Some(data)) = found else { continue };
                     let rate = 2f64.powf(a.transpose / 12.0);
                     let gain = db_to_gain(a.gain_db);
-                    let fade = (0.003 * sr) as i64;
+                    // short fades at the clip edges prevent clicks even when none are asked for
+                    let min_fade = ((0.003 * sr) as i64).max(1) as f64;
+                    let fade_in = (a.fade_in * sr).max(min_fade);
+                    let fade_out = (a.fade_out * sr).max(min_fade);
+                    let offset = a.offset * sr * if stretched { a.stretch } else { 1.0 };
+                    // halves of a split clip continue each other: no fade at the shared edge
+                    let (join_in, join_out) = seamless_edges(pt, clip, ctx.tempo);
                     let table = sinc_table();
                     for (j, f) in rt.buf[o..o + n].iter_mut().enumerate() {
                         let s = s0 + j as i64;
                         if s < cs || s >= ce {
                             continue;
                         }
-                        let p = (s - cs) as f64 * rate + a.offset * sr;
+                        let p = (s - cs) as f64 * rate + offset;
                         if p >= data.frames.len() as f64 {
                             break;
                         }
                         let x = if rate == 1.0 && p.fract() == 0.0 { data.frames[p as usize] } else { table.read(&data.frames, p) };
-                        // short fades at the clip edges prevent clicks
-                        let edge = ((s - cs).min(ce - 1 - s) as f64 / fade.max(1) as f64).min(1.0);
+                        let e_in = if join_in { 1.0 } else { (s - cs) as f64 / fade_in };
+                        let e_out = if join_out { 1.0 } else { (ce - 1 - s) as f64 / fade_out };
+                        let edge = e_in.min(e_out).min(1.0);
                         f[0] += x[0] * gain * edge;
                         f[1] += x[1] * gain * edge;
                     }
@@ -722,11 +749,40 @@ fn process_block(rt: &mut RtTrack, pt: &Track, ctx: &BlockCtx, o: usize, n: usiz
 }
 
 /// Collect note-ons whose start sample falls in [s0, s1), and schedule their note-offs.
+/// Whether another audible clip on the track continues this clip's audio exactly at its start
+/// and at its end (as the two halves of a split clip do).
+fn seamless_edges(track: &Track, clip: &crate::model::Clip, tempo: f64) -> (bool, bool) {
+    let Some(a) = clip.audio.as_ref() else { return (false, false) };
+    let secs = |ticks: i64| ticks as f64 / PPQ as f64 * 60.0 / tempo;
+    let same = |b: &crate::model::AudioRef| b.path == a.path && b.stretch == a.stretch && b.transpose == a.transpose && b.gain_db == a.gain_db;
+    let per_sec = 2f64.powf(a.transpose / 12.0) / a.stretch;
+    let mut before = false;
+    let mut after = false;
+    for o in &track.clips {
+        let Some(b) = o.audio.as_ref() else { continue };
+        if o.muted || o.id == clip.id || !same(b) {
+            continue;
+        }
+        if o.start + o.length == clip.start && a.fade_in == 0.0 && (b.offset + secs(o.length) * per_sec - a.offset).abs() < 1e-6 {
+            before = true;
+        }
+        if clip.start + clip.length == o.start && a.fade_out == 0.0 && (a.offset + secs(clip.length) * per_sec - b.offset).abs() < 1e-6 {
+            after = true;
+        }
+    }
+    (before, after)
+}
+
+/// Cache key for a time-stretched copy of an audio file.
+fn audio_key(path: &str, stretch: f64) -> String {
+    format!("{path}\u{0}{stretch:.6}")
+}
+
 fn collect_notes(track: &Track, s0: i64, s1: i64, spt: f64, events: &mut Vec<Ev>, pending: &mut Vec<(i64, u8)>) {
     let t0 = s0 as f64 / spt;
     let t1 = s1 as f64 / spt;
     for clip in &track.clips {
-        if clip.notes.is_empty() || clip.length <= 0 {
+        if clip.notes.is_empty() || clip.length <= 0 || clip.muted {
             continue;
         }
         let cs = clip.start;

@@ -108,7 +108,7 @@ pub fn clip_text(p: &Project, track: &Track, c: &Clip) -> String {
     }
     s.push('\n');
     if let Some(a) = &c.audio {
-        s.push_str(&format!("audio {} offset {}s gain {} dB transpose {}\n", a.path, fmt_num(a.offset), fmt_num(a.gain_db), fmt_num(a.transpose)));
+        s.push_str(&format!("audio {} offset {}s gain {} dB transpose {} stretch {} fade_in {}s fade_out {}s{}\n", a.path, fmt_num(a.offset), fmt_num(a.gain_db), fmt_num(a.transpose), fmt_num(a.stretch), fmt_num(a.fade_in), fmt_num(a.fade_out), if c.muted { " MUTED" } else { "" }));
         return s;
     }
     s.push_str("notes (pitch position length velocity; position is bar.beat.tick from the clip start):\n");

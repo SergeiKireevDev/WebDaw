@@ -122,7 +122,8 @@ impl Store {
             if let Ok((frames, sr)) = crate::wav::read(&self.dir.join(&path)) {
                 let offset = cmd.get("offset").and_then(|o| o.as_f64()).unwrap_or(0.0);
                 let rate = 2f64.powf(cmd.get("transpose").and_then(|o| o.as_f64()).unwrap_or(0.0) / 12.0);
-                let secs = ((frames.len() as f64 / sr as f64) - offset).max(0.05) / rate;
+                let stretch = cmd.get("stretch").and_then(|o| o.as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0);
+                let secs = ((frames.len() as f64 / sr as f64) - offset).max(0.05) * stretch / rate;
                 let ticks = seconds_to_ticks(secs, project.tempo).ceil() as i64;
                 cmd["__file_ticks"] = json!(ticks.max(PPQ / 4));
             }

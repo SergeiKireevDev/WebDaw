@@ -93,6 +93,9 @@ pub struct Clip {
     pub notes: Vec<Note>,
     #[serde(default)]
     pub audio: Option<AudioRef>,
+    /// A muted clip stays on the timeline but makes no sound (used when comping takes).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -107,6 +110,18 @@ pub struct AudioRef {
     /// Semitones of repitch (resampling; changes speed).
     #[serde(default)]
     pub transpose: f64,
+    /// Time-stretch ratio with pitch preserved: 2.0 plays twice as long, 0.5 twice as fast.
+    #[serde(default = "one")]
+    pub stretch: f64,
+    /// Fade lengths in seconds at the clip edges.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

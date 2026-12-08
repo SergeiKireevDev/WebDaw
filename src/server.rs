@@ -40,6 +40,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/analyze", post(post_analyze))
         .route("/image", get(get_image))
         .route("/upload", post(post_upload))
+        .route("/peaks", get(get_peaks))
         .route("/tool/:name", post(post_tool))
         .route("/ws", get(ws_upgrade));
     let protected = Router::new()
@@ -282,6 +283,45 @@ async fn post_upload(State(app): S, Query(q): Query<HashMap<String, String>>, bo
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
     }
     Json(json!({"path": format!("audio/{clean}")})).into_response()
+}
+
+/// Waveform overview of a project audio file: GET /api/peaks?path=audio/take1.wav
+/// Returns {"seconds", "peaks": [absolute peak per bin, 0..1]}. Cached per file and mtime.
+async fn get_peaks(State(app): S, Query(q): Query<HashMap<String, String>>) -> Response {
+    type Cache = std::sync::Mutex<HashMap<String, (std::time::SystemTime, Value)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let Some(rel) = q.get("path").and_then(|p| safe_path(p).ok()) else { return bad("peaks needs ?path=<wav inside the project>") };
+    let full = app.dir.join(&rel);
+    let Ok(mtime) = std::fs::metadata(&full).and_then(|m| m.modified()) else { return StatusCode::NOT_FOUND.into_response() };
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((t, v)) = cache.lock().unwrap().get(&rel) {
+        if *t == mtime {
+            return Json(v.clone()).into_response();
+        }
+    }
+    let computed = tokio::task::spawn_blocking(move || {
+        let (frames, sr) = crate::wav::read(&full).map_err(|e| e.to_string())?;
+        let bins = 2000.min(frames.len().max(1));
+        let per = frames.len() as f64 / bins as f64;
+        let peaks: Vec<f64> = (0..bins)
+            .map(|b| {
+                let a = (b as f64 * per) as usize;
+                let z = (((b + 1) as f64 * per) as usize).min(frames.len()).max(a + 1).min(frames.len());
+                let pk = frames[a..z].iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()));
+                (pk.min(1.0) * 1000.0).round() / 1000.0
+            })
+            .collect();
+        Ok::<Value, String>(json!({"seconds": frames.len() as f64 / sr as f64, "peaks": peaks}))
+    })
+    .await;
+    match computed {
+        Ok(Ok(v)) => {
+            cache.lock().unwrap().insert(rel, (mtime, v.clone()));
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => bad(e),
+        Err(e) => bad(e.to_string()),
+    }
 }
 
 async fn get_render_file(State(app): S, AxPath(path): AxPath<String>) -> Response {

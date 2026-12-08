@@ -237,3 +237,98 @@ fn solo_and_stems_follow_routing() {
     };
     assert!(sum_stems < 1e-9, "stems do not sum to the mix: residual {sum_stems}");
 }
+
+fn sine_wav(dir: &Path, name: &str, hz: f64, secs: f64) {
+    let sr = 48000u32;
+    let frames: Vec<[f64; 2]> = (0..(secs * sr as f64) as usize).map(|i| [0.5 * (std::f64::consts::TAU * hz * i as f64 / sr as f64).sin(); 2]).collect();
+    std::fs::create_dir_all(dir.join("audio")).unwrap();
+    std::fs::write(dir.join("audio").join(name), daw::wav::encode(&frames, sr, daw::wav::BitDepth::F32, false)).unwrap();
+}
+
+fn cycles(frames: &[[f64; 2]]) -> usize {
+    frames.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count()
+}
+
+fn rms(frames: &[[f64; 2]]) -> f64 {
+    (frames.iter().map(|f| f[0] * f[0]).sum::<f64>() / frames.len() as f64).sqrt()
+}
+
+#[test]
+fn time_stretch_keeps_pitch_and_level() {
+    let sr = 48000.0;
+    let input: Vec<[f64; 2]> = (0..96000).map(|i| [0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / sr).sin(); 2]).collect();
+    for ratio in [0.5, 0.8, 1.5, 2.0] {
+        let out = time_stretch(&input, ratio, sr);
+        assert_eq!(out.len(), (96000.0 * ratio) as usize);
+        let mid = &out[out.len() / 4..out.len() / 4 + 24000];
+        let c = cycles(mid);
+        assert!((219..=221).contains(&c), "ratio {ratio}: {c} cycles in 0.5 s, expected 220");
+        let db = 20.0 * (rms(mid) / rms(&input[24000..48000])).log10();
+        assert!(db.abs() < 0.5, "ratio {ratio}: level changed by {db:.2} dB");
+    }
+    // a click train keeps its spacing scaled by the ratio: each click lands within 50 ms of
+    // where it belongs (WSOLA can repeat a transient inside one window; it must not scatter them)
+    let mut clicks = vec![[0.0f64; 2]; 96000];
+    for k in 0..8 {
+        for i in 0..200 {
+            let env = (-(i as f64) / 30.0).exp();
+            clicks[k * 12000 + i] = [env * (i as f64 * 0.9).sin(); 2];
+        }
+    }
+    let out = time_stretch(&clicks, 2.0, sr);
+    let energy = |a: usize, b: usize| out[a..b].iter().map(|f| f[0] * f[0]).sum::<f64>();
+    let total = energy(0, out.len());
+    let near: f64 = (0..8).map(|k| energy((k * 24000usize).saturating_sub(2400), k * 24000 + 2400)).sum();
+    assert!(near / total > 0.9, "only {:.0}% of click energy is near the expected positions", 100.0 * near / total);
+}
+
+#[test]
+fn audio_clips_stretch_split_and_mute() {
+    let dir = std::env::temp_dir().join(format!("daw-audio-{}", std::process::id()));
+    sine_wav(&dir, "tone.wav", 330.0, 1.0);
+    let base = json!([
+        {"cmd":"set_project","tempo":120},
+        {"cmd":"add_track","name":"Vox","kind":"audio"},
+        {"cmd":"add_audio_clip","track":"vox","path":"audio/tone.wav","start":"1.1.0","length":"1b","stretch":2.0},
+    ]);
+    let p = project(base.clone());
+    let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(&p) };
+    let r = render(&p, &dir, &o);
+    // the 1 s file stretched 2x fills the 2 s bar at the original pitch
+    let late = &r.frames[72000..96000 - 480];
+    let c = cycles(late);
+    let expect = (330.0 * late.len() as f64 / 48000.0) as usize;
+    assert!(c.abs_diff(expect) <= 1, "stretched clip: {c} cycles, expected {expect}");
+    assert!(rms(late) > 0.2, "stretched clip is silent in its second half");
+
+    // splitting is inaudible: the two halves continue each other sample for sample
+    let mut split = p.clone();
+    let res = apply_command(&mut split, &json!({"cmd":"split_clip","clip":"vox/tone","at":"1.3.0"})).unwrap();
+    let s = render(&split, &dir, &o);
+    let diff = r.frames.iter().zip(&s.frames).fold(0.0f64, |m, (a, b)| m.max((a[0] - b[0]).abs()));
+    assert!(diff < 1e-9, "split changed the audio by {diff}");
+    // muting the right half silences exactly that half
+    apply_command(&mut split, &json!({"cmd":"set_clip","clip":res["right"],"muted":true})).unwrap();
+    let m = render(&split, &dir, &o);
+    assert!(rms(&m.frames[2000..46000]) > 0.2);
+    assert!(peak_of(&m.frames[48000..]) < 1e-9, "muted half still sounds");
+
+    // note clips: splitting a looped clip flattens it without changing the result
+    let song = project(json!([
+        {"cmd":"set_project","tempo":120},
+        {"cmd":"add_track","name":"Bass","preset":"saw_bass"},
+        {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"2b","loop":"1b","pattern":{"step":"1/8","A1":"x.x.x.x."}},
+    ]));
+    let o2 = RenderOpts { to: 7680, ..o.clone() };
+    let a = render(&song, Path::new("."), &o2);
+    let mut cut = song.clone();
+    apply_command(&mut cut, &json!({"cmd":"split_clip","clip":"bass/clip","at":"2.1.0"})).unwrap();
+    assert_eq!(cut.track("bass").unwrap().clips.len(), 2);
+    let b = render(&cut, Path::new("."), &o2);
+    assert!(a.frames.iter().zip(&b.frames).all(|(x, y)| x == y), "splitting a looped note clip changed the render");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn peak_of(frames: &[[f64; 2]]) -> f64 {
+    frames.iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()))
+}

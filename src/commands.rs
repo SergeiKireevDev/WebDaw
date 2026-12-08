@@ -94,13 +94,24 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("pattern", "object", false, "Step sequencer rows: {\"step\":\"1/16\",\"kick\":\"x...x...x...x...\",\"hat\":\"..x...x...x...x.\"}. x = hit, X = accent, o = ghost, anything else = rest. Keys are pitches or drum names."),
         ], r#"{"cmd":"add_clip","track":"drums","start":"1.1.0","length":"8b","loop":"1b","pattern":{"kick":"x...x...x...x...","snare":"....x.......x..."}}"#),
         c("remove_clip", "Delete a clip.", vec![f("clip", "id", true, "Clip id")], r#"{"cmd":"remove_clip","clip":"bass/verse"}"#),
-        c("set_clip", "Move, resize, rename or re-loop a clip.", vec![
+        c("split_clip", "Cut a clip in two at a timeline position. A looped clip is flattened into plain notes first. Use with set_clip muted to comp takes.", vec![
+            f("clip", "id", true, "Clip id"),
+            f("at", "position", true, "Timeline position inside the clip"),
+        ], r#"{"cmd":"split_clip","clip":"vocals/take1","at":"7.1.0"}"#),
+        c("set_clip", "Move, resize, rename, mute or re-loop a clip; for audio clips also gain, offset, transpose, stretch and fades.", vec![
             f("clip", "id", true, "Clip id"),
             f("start", "position", false, ""),
             f("length", "duration", false, ""),
             f("name", "string", false, ""),
             f("loop", "duration|null", false, "null removes looping"),
             f("track", "id", false, "Move the clip to another track"),
+            f("muted", "bool", false, "A muted clip stays in place but is silent"),
+            f("gain_db", "number", false, "Audio clips only"),
+            f("offset", "number", false, "Audio clips only: seconds to skip at the start of the file"),
+            f("transpose", "number", false, "Audio clips only: semitones (changes speed)"),
+            f("stretch", "number", false, "Audio clips only: time-stretch ratio 0.25..4, pitch preserved. The clip length is not changed"),
+            f("fade_in", "number", false, "Audio clips only: seconds"),
+            f("fade_out", "number", false, "Audio clips only: seconds"),
         ], r#"{"cmd":"set_clip","clip":"bass/verse","start":"9.1.0"}"#),
         c("duplicate_clip", "Copy a clip to another position (and optionally another track).", vec![
             f("clip", "id", true, "Source clip"),
@@ -152,6 +163,9 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("offset", "number", false, "Seconds to skip at the start of the file"),
             f("gain_db", "number", false, ""),
             f("transpose", "number", false, "Semitones (changes speed)"),
+            f("stretch", "number", false, "Time-stretch ratio 0.25..4 with pitch preserved (2 = twice as long)"),
+            f("fade_in", "number", false, "Seconds"),
+            f("fade_out", "number", false, "Seconds"),
             f("name", "string", false, ""),
         ], r#"{"cmd":"add_audio_clip","track":"vocals","path":"audio/take1.wav","start":"5.1.0"}"#),
     ]
@@ -728,13 +742,58 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             let content = loop_length.unwrap_or(length);
             let outside = notes.iter().filter(|n| n.start >= content).count();
             let count = notes.len();
-            p.tracks[ti].clips.push(Clip { id: id.clone(), name: cname.to_string(), start, length, loop_length, notes, audio: None });
+            p.tracks[ti].clips.push(Clip { id: id.clone(), name: cname.to_string(), start, length, loop_length, notes, audio: None, muted: false });
             p.tracks[ti].clips.sort_by_key(|c| c.start);
             let mut res = json!({ "clip": id, "notes": count });
             if outside > 0 {
                 res["warning"] = json!(format!("{outside} note(s) start after the clip's {} and will not play", if loop_length.is_some() { "loop length" } else { "length" }));
             }
             Ok(res)
+        }
+        "split_clip" => {
+            let (ti, ci) = clip_loc(p, get_str(o, "clip")?)?;
+            let at = parse_pos(&o["at"], m)?;
+            let clip = p.tracks[ti].clips[ci].clone();
+            if at <= clip.start || at >= clip.start + clip.length {
+                return Err(format!("split point {} is not inside clip \"{}\" ({} to {})", format_pos(at, m), clip.id, format_pos(clip.start, m), format_pos(clip.start + clip.length, m)));
+            }
+            let cut = at - clip.start;
+            let mut left = clip.clone();
+            let mut right = clip.clone();
+            left.length = cut;
+            right.start = at;
+            right.length = clip.length - cut;
+            if let (Some(la), Some(ra)) = (left.audio.as_mut(), right.audio.as_mut()) {
+                let secs = cut as f64 / PPQ as f64 * 60.0 / p.tempo;
+                ra.offset += secs * 2f64.powf(ra.transpose / 12.0) / ra.stretch;
+                ra.fade_in = 0.0;
+                la.fade_out = 0.0;
+            } else {
+                let loop_len = clip.loop_length.filter(|l| *l > 0).unwrap_or(clip.length);
+                let mut flat = vec![];
+                let mut base = 0;
+                while base < clip.length {
+                    for n in &clip.notes {
+                        let s = base + n.start;
+                        if n.start >= loop_len || s >= clip.length {
+                            break;
+                        }
+                        flat.push(Note { start: s, length: n.length.min(clip.length - s), ..*n });
+                    }
+                    base += loop_len;
+                }
+                left.loop_length = None;
+                right.loop_length = None;
+                left.notes = flat.iter().filter(|n| n.start < cut).map(|n| Note { length: n.length.min(cut - n.start), ..*n }).collect();
+                right.notes = flat.iter().filter(|n| n.start >= cut).map(|n| Note { start: n.start - cut, ..*n }).collect();
+            }
+            let tid = p.tracks[ti].id.clone();
+            right.id = unique_id(&format!("{tid}/{}", slugify(&clip.name)), &p.all_ids());
+            let ids = json!({ "left": left.id, "right": right.id });
+            p.tracks[ti].clips[ci] = left;
+            p.tracks[ti].clips.push(right);
+            p.tracks[ti].clips.sort_by_key(|c| c.start);
+            Ok(ids)
         }
         "remove_clip" => {
             let (ti, ci) = clip_loc(p, get_str(o, "clip")?)?;
@@ -758,6 +817,22 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             }
             if let Some(v) = o.get("loop") {
                 clip.loop_length = if v.is_null() { None } else { Some(parse_dur(v, m)?).filter(|l| *l > 0) };
+            }
+            if let Some(b) = opt_bool(o, "muted")? {
+                clip.muted = b;
+            }
+            let audio_fields = [("gain_db", -70.0, 24.0), ("offset", 0.0, 36000.0), ("transpose", -48.0, 48.0), ("stretch", 0.25, 4.0), ("fade_in", 0.0, 600.0), ("fade_out", 0.0, 600.0)];
+            for (k, lo, hi) in audio_fields {
+                let Some(v) = opt_f64(o, k, lo, hi)? else { continue };
+                let Some(a) = clip.audio.as_mut() else { return Err(format!("\"{k}\" applies to audio clips; \"{}\" is a note clip", clip.id)) };
+                match k {
+                    "gain_db" => a.gain_db = v,
+                    "offset" => a.offset = v,
+                    "transpose" => a.transpose = v,
+                    "stretch" => a.stretch = v,
+                    "fade_in" => a.fade_in = v,
+                    _ => a.fade_out = v,
+                }
             }
             let mut dest = ti;
             if let Some(t) = opt_str(o, "track")? {
@@ -945,8 +1020,11 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
                 offset: opt_f64(o, "offset", 0.0, 36000.0)?.unwrap_or(0.0),
                 gain_db: opt_f64(o, "gain_db", -70.0, 24.0)?.unwrap_or(0.0),
                 transpose: opt_f64(o, "transpose", -48.0, 48.0)?.unwrap_or(0.0),
+                stretch: opt_f64(o, "stretch", 0.25, 4.0)?.unwrap_or(1.0),
+                fade_in: opt_f64(o, "fade_in", 0.0, 600.0)?.unwrap_or(0.0),
+                fade_out: opt_f64(o, "fade_out", 0.0, 600.0)?.unwrap_or(0.0),
             };
-            p.tracks[ti].clips.push(Clip { id: id.clone(), name: cname, start, length, loop_length: None, notes: vec![], audio: Some(audio) });
+            p.tracks[ti].clips.push(Clip { id: id.clone(), name: cname, start, length, loop_length: None, notes: vec![], audio: Some(audio), muted: false });
             p.tracks[ti].clips.sort_by_key(|c| c.start);
             Ok(json!({ "clip": id }))
         }

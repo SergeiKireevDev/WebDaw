@@ -785,3 +785,81 @@ pub fn fft(re: &mut [f64], im: &mut [f64]) {
 pub fn hann(i: usize, n: usize) -> f64 {
     0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()
 }
+
+/// Time-stretch with pitch preserved (WSOLA: waveform-similarity overlap-add).
+/// `ratio` 2.0 makes the audio twice as long. Deterministic; runs offline when a clip is loaded.
+pub fn time_stretch(input: &[Frame], ratio: f64, sr: f64) -> Vec<Frame> {
+    if (ratio - 1.0).abs() < 1e-9 || input.is_empty() {
+        return input.to_vec();
+    }
+    let n = (((sr * 0.040) as usize) / 2 * 2).max(64); // 40 ms window
+    let hs = n / 2; // synthesis hop
+    let tol = (sr * 0.010) as isize; // search +-10 ms for the best-aligned segment
+    let len = input.len();
+    let out_len = (len as f64 * ratio).round() as usize;
+    let mono: Vec<f32> = input.iter().map(|f| (f[0] + f[1]) as f32).collect();
+    let at = |i: isize| -> Frame { if i >= 0 && (i as usize) < len { input[i as usize] } else { [0.0; 2] } };
+    let window: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos()).collect();
+    let mut out = vec![[0.0f64; 2]; out_len + n];
+    let mut prev: isize = 0;
+    let mut k = 0usize;
+    loop {
+        let out_pos = k * hs;
+        if out_pos >= out_len {
+            break;
+        }
+        // never start a segment so late that it would run off the end of the input
+        let max_pos = len.saturating_sub(n) as isize;
+        let target = ((out_pos as f64 / ratio).round() as isize).min(max_pos);
+        let pos = if k == 0 {
+            0
+        } else {
+            // the segment that would continue the previous one seamlessly
+            let natural = prev + hs as isize;
+            let mut best = target;
+            let mut best_score = f32::NEG_INFINITY;
+            let lo = (target - tol).max(0);
+            let hi = (target + tol).min(max_pos);
+            if natural >= lo && natural <= hi {
+                best = natural; // already continuous: nothing to search for
+            } else if natural >= 0 && (natural as usize) + hs <= len {
+                let reference = &mono[natural as usize..natural as usize + hs];
+                let mut cand = lo;
+                while cand <= hi {
+                    let c = cand as usize;
+                    if c + hs > len {
+                        break;
+                    }
+                    let seg = &mono[c..c + hs];
+                    let mut dot = 0.0f32;
+                    let mut energy = 1e-9f32;
+                    let mut i = 0;
+                    while i < hs {
+                        dot += reference[i] * seg[i];
+                        energy += seg[i] * seg[i];
+                        i += 2;
+                    }
+                    let score = dot / energy.sqrt();
+                    if score > best_score {
+                        best_score = score;
+                        best = cand;
+                    }
+                    cand += 1;
+                }
+            }
+            best
+        };
+        for i in 0..n {
+            // the first window has no predecessor to overlap with: keep its rising half at unity
+            let w = if k == 0 && i < hs { 1.0 } else { window[i] };
+            let x = at(pos + i as isize);
+            let o = &mut out[out_pos + i];
+            o[0] += x[0] * w;
+            o[1] += x[1] * w;
+        }
+        prev = pos;
+        k += 1;
+    }
+    out.truncate(out_len);
+    out
+}
