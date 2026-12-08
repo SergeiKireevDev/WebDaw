@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web DAW</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23181530'/%3E%3Cpath d='M3 11V6M6 12V4M9 10V7M12 12V5' stroke='%23ff5fa2' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand">WEB<span>DAW</span></div>
+  <button id="play" class="btn primary" title="Play / stop (Space)">▶</button>
+  <button id="stop" class="btn" title="Stop; press again to return to the start">■</button>
+  <button id="loop" class="btn" title="Loop the selected clip, or the whole song">⟲</button>
+  <div id="pos" class="readout" title="Position (bar.beat)">1.1</div>
+  <label class="field">BPM <input id="tempo" type="number" min="20" max="400" step="1"></label>
+  <label class="field">Bars <input id="bars" type="number" min="1" max="999" step="1"></label>
+  <div class="sep"></div>
+  <button id="undo" class="btn" title="Undo (Ctrl+Z)">↶</button>
+  <button id="redo" class="btn" title="Redo (Ctrl+Shift+Z)">↷</button>
+  <button id="palette-btn" class="btn" title="Command palette (Ctrl+K)">⌘K</button>
+  <div class="grow"></div>
+  <div id="project-name" class="readout dim"></div>
+  <button id="render" class="btn" title="Render the song to a WAV file">Render</button>
+  <button id="audio" class="btn" title="Turn live audio on or off">🔈 Audio off</button>
+  <span id="conn" class="dot" title="Connection"></span>
+</header>
+
+<main id="main">
+  <section id="arrange">
+    <div id="headers"></div>
+    <div id="timeline-wrap"><canvas id="timeline"></canvas></div>
+  </section>
+  <div id="add-row">
+    <button class="btn small" data-add="synth">+ Synth</button>
+    <button class="btn small" data-add="drums">+ Drums</button>
+    <button class="btn small" data-add="audio">+ Audio</button>
+    <button class="btn small" data-add="bus">+ Bus</button>
+    <span class="hint">Double-click a lane to add a clip · drag to move · drag the right edge to resize · Delete removes · Ctrl+D duplicates · Ctrl+wheel zooms</span>
+  </div>
+  <section id="bottom">
+    <nav id="tabs">
+      <button data-tab="roll" class="active">Piano roll</button>
+      <button data-tab="devices">Devices</button>
+      <button data-tab="history">History</button>
+      <button data-tab="agents">Agents</button>
+    </nav>
+    <div id="tab-roll" class="tab active">
+      <div id="roll-bar"><span id="roll-title" class="dim">Select a clip to edit its notes</span>
+        <span class="grow"></span>
+        <label class="field">Grid <select id="grid"><option value="240">1/16</option><option value="480">1/8</option><option value="960">1/4</option><option value="120">1/32</option><option value="320">1/8T</option><option value="160">1/16T</option></select></label>
+        <span class="hint">Click to add · drag to move · right edge to resize · right-click to delete · wheel over a note changes velocity</span>
+      </div>
+      <div id="roll-wrap"><canvas id="roll"></canvas></div>
+    </div>
+    <div id="tab-devices" class="tab"></div>
+    <div id="tab-history" class="tab"></div>
+    <div id="tab-agents" class="tab"></div>
+  </section>
+</main>
+
+<div id="palette" class="overlay hidden">
+  <div class="panel">
+    <input id="palette-input" placeholder="Type an action, or paste a JSON command like {&quot;cmd&quot;:&quot;set_project&quot;,&quot;tempo&quot;:96}" autocomplete="off">
+    <div id="palette-list"></div>
+  </div>
+</div>
+<div id="login" class="overlay hidden">
+  <div class="panel pad">
+    <h2>Access token</h2>
+    <p class="dim">The token is printed when the server starts and stored in the project's <code>.token</code> file.</p>
+    <input id="login-input" placeholder="Paste the token" autocomplete="off">
+    <button id="login-go" class="btn primary">Connect</button>
+    <p id="login-err" class="err"></p>
+  </div>
+</div>
+<div id="toasts"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,139 @@
+// Drives the web UI in headless Chromium over the DevTools protocol (no test framework needed).
+// Usage: node scripts/uitest.mjs <url-with-token> <output-dir>
+import { spawn } from 'node:child_process';
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+
+const [url, outDir = 'target/ui'] = process.argv.slice(2);
+if (!url) { console.error('usage: node scripts/uitest.mjs <url> [out-dir]'); process.exit(2); }
+mkdirSync(outDir, { recursive: true });
+const candidates = [process.env.CHROME, `${homedir()}/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome`, '/usr/bin/chromium', '/usr/bin/google-chrome'].filter(Boolean);
+const chromePath = candidates.find((p) => existsSync(p));
+if (!chromePath) { console.error('no Chromium found; set CHROME=/path/to/chrome'); process.exit(2); }
+const port = 9300 + Math.floor(Math.random() * 500);
+const chrome = spawn(chromePath, ['--headless=new', `--remote-debugging-port=${port}`, '--no-sandbox', '--window-size=1500,950', '--autoplay-policy=no-user-gesture-required', '--mute-audio', `--user-data-dir=/tmp/daw-uitest-${port}`, 'about:blank'], { stdio: 'ignore' });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failed = false;
+const problems = [];
+
+try {
+  let target;
+  for (let i = 0; i < 50 && !target; i++) {
+    await sleep(200);
+    try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page'); } catch {}
+  }
+  if (!target) throw new Error('Chromium did not start');
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  let id = 0; const pending = new Map();
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(m.error.message)) : res(m.result); return; }
+    if (m.method === 'Runtime.exceptionThrown') problems.push('exception: ' + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text));
+    if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') problems.push('console.error: ' + m.params.args.map((a) => a.value ?? a.description).join(' '));
+    if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') problems.push('log: ' + m.params.entry.text + ' ' + (m.params.entry.url || ''));
+  };
+  const send = (method, params = {}) => new Promise((res, rej) => { pending.set(++id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
+  const evaluate = async (expr) => { const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
+  const shot = async (name) => { const r = await send('Page.captureScreenshot', { format: 'png' }); writeFileSync(`${outDir}/${name}.png`, Buffer.from(r.data, 'base64')); };
+  const mouse = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...extra });
+  const click = async (x, y, count = 1) => { await mouse('mousePressed', x, y, { clickCount: count }); await mouse('mouseReleased', x, y, { clickCount: count }); };
+  const drag = async (x0, y0, x1, y1) => { await mouse('mousePressed', x0, y0); for (let i = 1; i <= 6; i++) await mouse('mouseMoved', x0 + (x1 - x0) * i / 6, y0 + (y1 - y0) * i / 6); await mouse('mouseReleased', x1, y1); };
+  const rect = (sel) => evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
+  const check = (name, ok, detail = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`); if (!ok) failed = true; };
+
+  await send('Runtime.enable'); await send('Page.enable'); await send('Log.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 950, deviceScaleFactor: 1, mobile: false });
+  await send('Page.navigate', { url });
+  await sleep(1800);
+  const state = () => evaluate(`fetch('/api/project', { headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token') } }).then((r) => r.json())`);
+
+  let p = (await state()).project;
+  check('page loads with the project', !!p && (await evaluate(`document.querySelectorAll('.th').length`)) === p.tracks.length, `${p.tracks.length} tracks`);
+  check('token is removed from the address bar', !(await evaluate('location.href')).includes('token='));
+  check('websocket connected', await evaluate(`document.querySelector('#conn').classList.contains('ok')`));
+  await shot('1-arrangement');
+
+  // add a synth track with the button
+  await evaluate(`document.querySelector('[data-add="synth"]').click()`); await sleep(500);
+  let p2 = (await state()).project;
+  check('“+ Synth” adds a track', p2.tracks.length === p.tracks.length + 1);
+  const newTrack = p2.tracks[p2.tracks.length - 2];
+  const tl = await rect('#timeline');
+  const rowY = tl.y + 24 + (p2.tracks.length - 2) * 56 + 28;
+  // double-click its lane to create a clip
+  await click(tl.x + 60, rowY, 1); await click(tl.x + 60, rowY, 2); await sleep(600);
+  p2 = (await state()).project;
+  const clip = p2.tracks.find((t) => t.id === newTrack.id).clips[0];
+  check('double-click creates a clip', !!clip, clip && clip.id);
+
+  // draw two notes in the piano roll
+  const roll = await rect('#roll-wrap');
+  await click(roll.x + 54 + 20, roll.y + 60); await sleep(350);
+  await click(roll.x + 54 + 120, roll.y + 90); await sleep(450);
+  p2 = (await state()).project;
+  let notes = p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes;
+  check('clicking the piano roll adds notes', notes.length === 2, `${notes.length} notes`);
+  // drag the first note one beat to the right
+  if (notes.length) {
+    const before = notes[0].start;
+    await drag(roll.x + 54 + 8, roll.y + 60, roll.x + 54 + 8 + 90, roll.y + 60); await sleep(450);
+    p2 = (await state()).project; notes = p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes;
+    check('dragging a note moves it', notes.some((n) => n.start === before + 960), JSON.stringify(notes.map((n) => n.start)));
+  }
+  await shot('2-piano-roll');
+
+  // drag the clip two bars later on the timeline
+  const ppb = await evaluate(`(() => { const c = document.querySelector('#timeline'); return c ? 1 : 0; })()`);
+  const start0 = p2.tracks.find((t) => t.id === newTrack.id).clips[0].start;
+  await drag(tl.x + 30, rowY, tl.x + 30 + 200, rowY); await sleep(500);
+  p2 = (await state()).project;
+  const start1 = p2.tracks.find((t) => t.id === newTrack.id).clips[0].start;
+  check('dragging a clip moves it', start1 > start0 && ppb === 1, `${start0} → ${start1} ticks`);
+
+  // devices tab: sliders render and a change is committed
+  await evaluate(`document.querySelector('[data-tab="devices"]').click()`); await sleep(300);
+  const sliders = await evaluate(`document.querySelectorAll('#tab-devices .dev .params input[type=range]').length`);
+  check('device panel shows generated parameter sliders', sliders > 10, `${sliders} sliders`);
+  await evaluate(`(() => { const add = [...document.querySelectorAll('#tab-devices [data-kind]')].find((b) => b.dataset.kind === 'reverb'); add.click(); })()`); await sleep(500);
+  p2 = (await state()).project;
+  check('“+ reverb” adds an effect', p2.tracks.find((t) => t.id === newTrack.id).effects.some((d) => d.kind === 'reverb'));
+  await shot('3-devices');
+
+  // undo from the keyboard brings the effect back off
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', modifiers: 2, key: 'z', code: 'KeyZ', windowsVirtualKeyCode: 90 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', modifiers: 2, key: 'z', code: 'KeyZ', windowsVirtualKeyCode: 90 }); await sleep(500);
+  p2 = (await state()).project;
+  check('Ctrl+Z undoes the last change', !p2.tracks.find((t) => t.id === newTrack.id).effects.some((d) => d.kind === 'reverb'));
+
+  // history and agents tabs
+  await evaluate(`document.querySelector('[data-tab="history"]').click()`); await sleep(400);
+  check('history lists changes with actors', (await evaluate(`document.querySelectorAll('#tab-history .badge').length`)) > 3);
+  await shot('4-history');
+  await evaluate(`document.querySelector('[data-tab="agents"]').click()`); await sleep(200);
+  check('agents tab shows connection commands', (await evaluate(`document.querySelector('#tab-agents').textContent`)).includes('claude mcp add'));
+
+  // audio: start playback and confirm PCM reaches the worklet and the playhead advances
+  await evaluate(`document.querySelector('[data-tab="roll"]').click()`);
+  await evaluate(`document.querySelector('#play').click()`); await sleep(2500);
+  const playing = await evaluate(`document.querySelector('#play').textContent`);
+  const pos = await evaluate(`document.querySelector('#pos').textContent`);
+  const audioState = await evaluate(`document.querySelector('#audio').textContent`);
+  check('play starts the transport and audio stream', playing.includes('❚') && audioState.includes('on') && pos !== '1.1', `position ${pos}, ${audioState}`);
+  const meters = await evaluate(`[...document.querySelectorAll('canvas.meter')].some((c) => { const d = c.getContext('2d').getImageData(0, 0, 12, 46).data; for (let i = 3; i < d.length; i += 4) if (d[i]) return true; return false; })`);
+  check('meters move during playback', meters);
+  await shot('5-playing');
+  await evaluate(`document.querySelector('#stop').click()`); await sleep(400);
+
+  // clean up what the test created
+  await evaluate(`fetch('/api/commands', { method: 'POST', headers: { Authorization: 'Bearer ' + localStorage.getItem('daw-token'), 'Content-Type': 'application/json' }, body: JSON.stringify({ actor: 'uitest', label: 'remove test track', commands: [{ cmd: 'remove_track', track: ${JSON.stringify(newTrack.id)} }] }) })`);
+  await sleep(300);
+  check('no JavaScript errors', problems.length === 0, problems.slice(0, 5).join(' | '));
+  ws.close();
+} catch (e) {
+  console.log('FAIL test run aborted — ' + e.message); failed = true;
+  if (problems.length) console.log(problems.slice(0, 8).join('\n'));
+} finally {
+  chrome.kill();
+}
+process.exit(failed ? 1 : 0);
