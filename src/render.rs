@@ -37,19 +37,13 @@ pub struct Rendered {
 pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     let mut proj = project.clone();
     if !opts.tracks.is_empty() {
+        // a stem is the mix with exactly these tracks soloed (a soloed bus brings what feeds it)
         for t in proj.tracks.iter_mut() {
-            if matches!(t.kind, TrackKind::Instrument | TrackKind::Audio) {
+            if t.kind != TrackKind::Master {
                 t.solo = opts.tracks.contains(&t.id);
                 if t.solo {
                     t.mute = false;
                 }
-            }
-        }
-        // a bus named as a stem keeps everything routed to it
-        let buses: Vec<String> = proj.tracks.iter().filter(|t| t.kind == TrackKind::Bus && opts.tracks.contains(&t.id)).map(|t| t.id.clone()).collect();
-        for t in proj.tracks.iter_mut() {
-            if t.output.as_ref().map(|o| buses.contains(o)).unwrap_or(false) {
-                t.solo = true;
             }
         }
     }
@@ -61,6 +55,7 @@ pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     let out_sr = opts.sample_rate.unwrap_or(proj.sample_rate);
     let os = opts.oversample.clamp(1, 4);
     let sr = out_sr as f64 * os as f64;
+    let t0 = std::time::Instant::now();
     let mut engine = Engine::new(sr, dir.to_path_buf());
     engine.sync(Arc::new(proj));
     let spt = engine.samples_per_tick();
@@ -85,6 +80,31 @@ pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     }
     // drop the graph's own delay so the file starts exactly at `from`
     let frames = &buf[latency..];
-    let frames = if os > 1 { decimate(frames, os) } else { frames.to_vec() };
+    let t1 = std::time::Instant::now();
+    let mut frames = if os > 1 { decimate(frames, os) } else { frames.to_vec() };
+    let t2 = std::time::Instant::now();
+    // A limiter that ends the master chain promises a ceiling. Limiting happens at the engine
+    // rate, and decimation or inter-sample peaks can overshoot it slightly, so the finished
+    // file is trimmed by a constant gain until its true peak honours the ceiling.
+    let master = project.master();
+    if !opts.dry_master {
+        if let Some(lim) = master.effects.iter().rev().find(|d| !d.bypass).filter(|d| d.kind == "limiter") {
+            let ceiling = crate::dsp::db_to_gain(lim.params.get("ceiling").copied().unwrap_or(-1.0));
+            let tp = crate::analyze::true_peak(&frames);
+            if tp > ceiling {
+                let g = ceiling / tp;
+                frames.iter_mut().for_each(|f| {
+                    f[0] *= g;
+                    f[1] *= g;
+                });
+            }
+        }
+    }
+    if std::env::var_os("DAW_TIMING").is_some() {
+        for (id, secs) in engine.cpu() {
+            eprintln!("  {id}: {secs:.2}s");
+        }
+        eprintln!("engine {:.2}s, decimate {:.2}s, true-peak trim {:.2}s", (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), t2.elapsed().as_secs_f64());
+    }
     Rendered { frames, sample_rate: out_sr }
 }

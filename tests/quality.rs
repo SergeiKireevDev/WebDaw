@@ -205,3 +205,35 @@ fn sidechain_ducks_the_pad() {
     println!("pad stem rms with kick key {keyed:.4}, without {free:.4}");
     assert!(keyed < free * 0.8, "sidechain did not duck: keyed {keyed}, unkeyed {free}");
 }
+
+#[test]
+fn solo_and_stems_follow_routing() {
+    let p = project(json!([
+        {"cmd":"add_track","name":"Dry","preset":"arp"},
+        {"cmd":"add_track","name":"Wet","preset":"arp"},
+        {"cmd":"add_track","name":"Verb","kind":"bus"},
+        {"cmd":"add_device","track":"verb","kind":"reverb","params":{"mix":1.0}},
+        {"cmd":"set_send","track":"wet","target":"verb","gain_db":0},
+        {"cmd":"add_clip","track":"dry","start":"1.1.0","length":"1b","notes":"C3 1.1.0 1/2"},
+        {"cmd":"add_clip","track":"wet","start":"1.1.0","length":"1b","notes":"G4 1.3.0 1/2"},
+    ]));
+    let rms = |tracks: &[&str]| {
+        let mut o = opts(&p, 1, 1);
+        o.tracks = tracks.iter().map(|s| s.to_string()).collect();
+        let r = render(&p, Path::new("."), &o);
+        (r.frames.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f64>() / r.frames.len() as f64).sqrt()
+    };
+    let (all, dry, wet, verb) = (rms(&[]), rms(&["dry"]), rms(&["wet"]), rms(&["verb"]));
+    println!("rms all {all:.4} dry {dry:.4} wet {wet:.4} verb-bus {verb:.4}");
+    assert!(dry > 0.001 && wet > dry * 0.5, "source stems are audible");
+    // the bus stem is only the reverb return: quieter than the wet track's dry+wet stem, and not the whole mix
+    assert!(verb > 0.0005 && verb < wet * 0.95 && verb < all * 0.9, "bus stem should contain only the reverb return");
+    // stems of the two sources add up to the whole mix (no master effects here)
+    let sum_stems = {
+        let render_one = |t: &str| { let mut o = opts(&p, 1, 1); o.tracks = vec![t.into()]; render(&p, Path::new("."), &o).frames };
+        let (a, b) = (render_one("dry"), render_one("wet"));
+        let full = render(&p, Path::new("."), &opts(&p, 1, 1)).frames;
+        full.iter().zip(a.iter().zip(b.iter())).map(|(f, (x, y))| (f[0] - x[0] - y[0]).abs()).fold(0.0, f64::max)
+    };
+    assert!(sum_stems < 1e-9, "stems do not sum to the mix: residual {sum_stems}");
+}

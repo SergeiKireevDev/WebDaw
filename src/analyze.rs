@@ -146,17 +146,49 @@ pub fn lufs(frames: &[Frame], sr: f64) -> (f64, f64, f64) {
     (integrated, st_max, lra)
 }
 
-/// Inter-sample peak estimate via 4x oversampling.
+/// Inter-sample peak estimate: 4x polyphase interpolation (12 taps per phase, as in
+/// ITU-R BS.1770), evaluated only around samples that could hold the maximum.
 pub fn true_peak(frames: &[Frame]) -> f64 {
+    const PHASE_TAPS: usize = 12;
+    static TABLE: std::sync::OnceLock<[[f64; PHASE_TAPS]; 3]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        // prototype low-pass at a quarter of the 4x rate; phase p holds every 4th tap
+        let len = PHASE_TAPS * 4 + 1;
+        let proto = lowpass_fir(len, 0.125, 8.0);
+        let mid = (len - 1) / 2;
+        let mut t = [[0.0; PHASE_TAPS]; 3];
+        for (p, row) in t.iter_mut().enumerate() {
+            let frac = p + 1; // output sits frac/4 of a sample after input index i
+            for (k, v) in row.iter_mut().enumerate() {
+                // input sample at offset j = k - 5 (from i-5 .. i+6)
+                let j = k as isize - 5;
+                let idx = mid as isize + frac as isize - 4 * j;
+                *v = if idx >= 0 && (idx as usize) < len { proto[idx as usize] * 4.0 } else { 0.0 };
+            }
+        }
+        t
+    });
     let mut peak: f64 = 0.0;
+    for f in frames {
+        peak = peak.max(f[0].abs()).max(f[1].abs());
+    }
+    if frames.len() < PHASE_TAPS {
+        return peak;
+    }
+    // An inter-sample peak higher than the current maximum needs neighbours that are already
+    // fairly high, so quieter regions are skipped.
+    let gate = peak * 0.5;
     for ch in 0..2 {
-        let mut a = Halfband::new(63);
-        let mut b = Halfband::new(33);
-        for f in frames {
-            let two = a.up(f[ch]);
-            for s in two {
-                let four = b.up(s);
-                peak = peak.max(four[0].abs()).max(four[1].abs());
+        for i in 5..frames.len() - 6 {
+            if frames[i][ch].abs() < gate && frames[i + 1][ch].abs() < gate {
+                continue;
+            }
+            for row in table.iter() {
+                let mut acc = 0.0;
+                for (k, c) in row.iter().enumerate() {
+                    acc += c * frames[i + k - 5][ch];
+                }
+                peak = peak.max(acc.abs());
             }
         }
     }

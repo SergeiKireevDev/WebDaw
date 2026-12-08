@@ -10,7 +10,7 @@ pub struct AudioData {
     pub sample_rate: f64,
 }
 
-pub trait Instrument: Send {
+pub trait Instrument: Send + Sync {
     fn set_param(&mut self, name: &str, v: f64);
     fn note_on(&mut self, pitch: u8, vel: u8);
     fn note_off(&mut self, pitch: u8);

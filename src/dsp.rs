@@ -447,18 +447,26 @@ impl DelayLine {
     pub fn read(&self, delay: usize) -> f64 {
         let n = self.buf.len();
         let d = delay.clamp(1, n);
-        self.buf[(self.pos + n - d) % n]
+        let mut i = self.pos + n - d;
+        if i >= n {
+            i -= n;
+        }
+        self.buf[i]
     }
     /// Fractional read with linear interpolation.
     #[inline]
     pub fn read_frac(&self, delay: f64) -> f64 {
         let n = self.buf.len();
         let d = delay.clamp(1.0, (n - 2) as f64);
-        let di = d.floor();
-        let f = d - di;
-        let i = di as usize;
-        let a = self.buf[(self.pos + n - i) % n];
-        let b = self.buf[(self.pos + n - i - 1) % n];
+        let di = d as usize;
+        let f = d - di as f64;
+        let mut i = self.pos + n - di;
+        if i >= n {
+            i -= n;
+        }
+        let j = if i == 0 { n - 1 } else { i - 1 };
+        let a = self.buf[i];
+        let b = self.buf[j];
         a + (b - a) * f
     }
     pub fn clear(&mut self) {
@@ -504,14 +512,69 @@ pub fn lowpass_fir(len: usize, fc: f64, beta: f64) -> Vec<f64> {
     h
 }
 
-/// A 2x up/down sampler pair built on one half-band FIR.
+/// Newest-first history with a mirrored buffer, so the last `len` samples are always one
+/// contiguous slice (no wrap-around checks in the inner loop).
+#[derive(Clone)]
+struct Ring {
+    buf: Vec<f64>,
+    pos: usize,
+    len: usize,
+}
+
+impl Ring {
+    fn new(len: usize) -> Ring {
+        let len = len.max(1);
+        Ring { buf: vec![0.0; len * 2], pos: 0, len }
+    }
+    #[inline]
+    fn push(&mut self, x: f64) {
+        self.pos = if self.pos == 0 { self.len - 1 } else { self.pos - 1 };
+        self.buf[self.pos] = x;
+        self.buf[self.pos + self.len] = x;
+    }
+    /// `slice()[j]` is the sample pushed `j` pushes ago.
+    #[inline]
+    fn slice(&self) -> &[f64] {
+        &self.buf[self.pos..self.pos + self.len]
+    }
+}
+
+/// One polyphase branch of the half-band filter: either a full set of taps or, for the branch
+/// that only contains the centre tap, a single delayed multiply.
+#[derive(Clone)]
+enum Branch {
+    Dense(Vec<f64>),
+    Single(usize, f64),
+}
+
+impl Branch {
+    fn new(taps: Vec<f64>) -> Branch {
+        let nz: Vec<usize> = taps.iter().enumerate().filter(|(_, t)| t.abs() > 1e-13).map(|(i, _)| i).collect();
+        if nz.len() == 1 {
+            Branch::Single(nz[0], taps[nz[0]])
+        } else {
+            Branch::Dense(taps)
+        }
+    }
+    #[inline]
+    fn dot(&self, hist: &[f64]) -> f64 {
+        match self {
+            Branch::Single(i, t) => hist[*i] * t,
+            Branch::Dense(taps) => taps.iter().zip(hist.iter()).map(|(a, b)| a * b).sum(),
+        }
+    }
+}
+
+/// A 2x up/down sampler pair built on one half-band FIR, evaluated in polyphase form
+/// (half of a half-band filter's taps are zero, so each output costs about len/2 multiplies).
 #[derive(Clone)]
 pub struct Halfband {
-    taps: Vec<f64>,
-    up_hist: Vec<f64>,
-    up_pos: usize,
-    down_hist: Vec<f64>,
-    down_pos: usize,
+    len: usize,
+    even: Branch,
+    odd: Branch,
+    up_hist: Ring,
+    down_even: Ring,
+    down_odd: Ring,
 }
 
 impl Halfband {
@@ -519,50 +582,31 @@ impl Halfband {
     /// (measured when the nonlinearity between them is the identity).
     pub fn new(len: usize) -> Halfband {
         let taps = lowpass_fir(len, 0.25, 9.0);
-        Halfband { up_hist: vec![0.0; len], up_pos: 0, down_hist: vec![0.0; len], down_pos: 0, taps }
+        let even: Vec<f64> = taps.iter().step_by(2).copied().collect();
+        let odd: Vec<f64> = taps.iter().skip(1).step_by(2).copied().collect();
+        let n = even.len().max(odd.len());
+        Halfband { len, even: Branch::new(even), odd: Branch::new(odd), up_hist: Ring::new(n), down_even: Ring::new(n), down_odd: Ring::new(n) }
     }
 
     pub fn latency(&self) -> usize {
-        (self.taps.len() - 1) / 2
-    }
-
-    #[inline]
-    fn push(hist: &mut [f64], pos: &mut usize, x: f64) {
-        hist[*pos] = x;
-        *pos += 1;
-        if *pos == hist.len() {
-            *pos = 0;
-        }
-    }
-
-    #[inline]
-    fn conv(taps: &[f64], hist: &[f64], pos: usize) -> f64 {
-        // hist[pos-1] is the newest sample
-        let n = hist.len();
-        let mut acc = 0.0;
-        let mut idx = if pos == 0 { n - 1 } else { pos - 1 };
-        for t in taps {
-            acc += t * hist[idx];
-            idx = if idx == 0 { n - 1 } else { idx - 1 };
-        }
-        acc
+        (self.len - 1) / 2
     }
 
     #[inline]
     pub fn up(&mut self, x: f64) -> [f64; 2] {
-        Self::push(&mut self.up_hist, &mut self.up_pos, x * 2.0);
-        let a = Self::conv(&self.taps, &self.up_hist, self.up_pos);
-        Self::push(&mut self.up_hist, &mut self.up_pos, 0.0);
-        let b = Self::conv(&self.taps, &self.up_hist, self.up_pos);
-        [a, b]
+        // zero-stuffed input with gain 2: the first output sees the even taps, the second the odd
+        self.up_hist.push(x * 2.0);
+        let h = self.up_hist.slice();
+        [self.even.dot(h), self.odd.dot(h)]
     }
 
     #[inline]
     pub fn down(&mut self, x: [f64; 2]) -> f64 {
-        // Convolve on the even sample so the round trip delay is a whole number of low-rate samples.
-        Self::push(&mut self.down_hist, &mut self.down_pos, x[0]);
-        let y = Self::conv(&self.taps, &self.down_hist, self.down_pos);
-        Self::push(&mut self.down_hist, &mut self.down_pos, x[1]);
+        // Output is taken on the even sample so the round trip delay is a whole number of
+        // low-rate samples. Even taps meet even-time samples, odd taps meet odd-time samples.
+        self.down_even.push(x[0]);
+        let y = self.even.dot(self.down_even.slice()) + self.odd.dot(self.down_odd.slice());
+        self.down_odd.push(x[1]);
         y
     }
 }

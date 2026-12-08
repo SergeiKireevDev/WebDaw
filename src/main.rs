@@ -218,10 +218,11 @@ fn render_cli(args: &Args, project: &Path) -> anyhow::Result<()> {
     let depth = wav::BitDepth::parse(args.flags.get("bits").map(|s| s.as_str()).unwrap_or("24")).ok_or_else(|| anyhow::anyhow!("--bits must be 16, 24 or 32f"))?;
     let started = std::time::Instant::now();
     let r = render(&p, project, &opts);
+    let render_secs = started.elapsed().as_secs_f64();
     let out = PathBuf::from(args.flags.get("out").cloned().unwrap_or_else(|| project.join("renders").join("render.wav").display().to_string()));
     std::fs::write(&out, wav::encode(&r.frames, r.sample_rate, depth, true))?;
     let a = analyze::analyze(&r.frames, r.sample_rate);
-    println!("rendered {} ({:.1}s of audio in {:.2}s)", out.display(), a.duration_s, started.elapsed().as_secs_f64());
+    println!("rendered {} ({:.1}s of audio in {:.2}s, {:.0}x real time; analysis and file writing took {:.2}s more)", out.display(), a.duration_s, render_secs, a.duration_s / render_secs.max(1e-9), started.elapsed().as_secs_f64() - render_secs);
     println!("{:.1} LUFS integrated, true peak {:.2} dBTP", a.lufs_integrated, a.true_peak_db);
     Ok(())
 }

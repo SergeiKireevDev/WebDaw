@@ -11,7 +11,7 @@ pub struct FxCtx<'a> {
     pub key: Option<&'a [Frame]>,
 }
 
-pub trait Effect: Send {
+pub trait Effect: Send + Sync {
     fn set_param(&mut self, name: &str, v: f64);
     fn process(&mut self, buf: &mut [Frame], ctx: &FxCtx);
     /// Processing delay in samples, reported for latency compensation.
