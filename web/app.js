@@ -526,12 +526,16 @@ function initRoll() {
     const rowH = st.t.instrument?.kind === 'drums' ? 20 : S.roll.rowH;
     const row = st.rows[Math.floor(y / rowH)]; const tick = (x - KEYS_W) / S.roll.ppb * PPQ;
     const note = row && [...st.notes].reverse().find((n) => n.pitch === row.pitch && tick >= n.start && tick < n.start + Math.max(n.length, 3 / S.roll.ppb * PPQ));
-    const edge = note && (note.start + note.length - tick) / PPQ * S.roll.ppb < 6 && note.length / PPQ * S.roll.ppb > 10;
+    const edge = note && (note.start + note.length - tick) / PPQ * S.roll.ppb < Math.min(6, note.length / PPQ * S.roll.ppb / 2);
     return { st, x, y, row, tick, note, edge };
   };
+  const removeNote = (h) => { h.st.notes.splice(h.st.notes.indexOf(h.note), 1); S.roll.hover = null; commitNotes(); drawRoll(false); };
   c.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return;
     const h = locate(e); if (!h || !h.row) return;
+    // delete on the press itself: right button, or Ctrl+click (the Mac trackpad "right click").
+    // Waiting for the contextmenu event is unreliable in embedded views and on trackpads.
+    if (e.button === 2 || (e.button === 0 && e.ctrlKey && !e.metaKey)) { e.preventDefault(); if (h.note) removeNote(h); return; }
+    if (e.button !== 0) return;
     if (h.x < KEYS_W) { audition(h.st.t.id, h.row.pitch); return; }
     const R = S.roll; const snap = (t) => Math.max(0, Math.round(t / R.grid) * R.grid);
     if (h.note) { R.drag = { note: h.note, mode: h.edge ? 'resize' : 'move', tick0: h.tick, start0: h.note.start, len0: h.note.length, changed: false }; }
@@ -545,15 +549,17 @@ function initRoll() {
   });
   window.addEventListener('mousemove', (e) => {
     const R = S.roll; const d = R.drag;
-    if (!d) { if (e.target === c) { const h = locate(e); c.style.cursor = h?.note ? (h.edge ? 'ew-resize' : 'grab') : h && h.x < KEYS_W ? 'pointer' : 'crosshair'; } return; }
+    if (!d) { if (e.target === c) { const h = locate(e); R.hover = h?.note || null; c.style.cursor = h?.note ? (h.edge ? 'ew-resize' : 'grab') : h && h.x < KEYS_W ? 'pointer' : 'crosshair'; } return; }
     const h = locate(e); if (!h) return;
-    const snap = (t) => Math.round(t / R.grid) * R.grid;
+    // Cmd (or Alt) while dragging: free of the grid, in 5-tick steps (about 1/200 of a beat)
+    const fine = e.metaKey || e.altKey;
+    const snap = (t) => (fine ? Math.round(t / 5) * 5 : Math.round(t / R.grid) * R.grid);
     if (d.mode === 'move') {
       const ns = Math.max(0, snap(d.start0 + h.tick - d.tick0));
       if (ns !== d.note.start) { d.note.start = ns; d.changed = true; }
       if (h.row && h.row.pitch !== d.note.pitch) { d.note.pitch = h.row.pitch; d.changed = true; audition(h.st.t.id, d.note.pitch, d.note.velocity, 120); }
     } else {
-      const nl = Math.max(R.grid, snap(d.len0 + h.tick - d.tick0));
+      const nl = Math.max(fine ? 10 : R.grid, snap(d.len0 + h.tick - d.tick0));
       if (nl !== d.note.length) { d.note.length = nl; d.changed = true; }
     }
     drawRoll(false);
@@ -563,10 +569,8 @@ function initRoll() {
     S.roll.drag = null; S.roll.lastLen = d.note.length;
     if (d.changed) commitNotes(); else drawRoll(false);
   });
-  c.addEventListener('contextmenu', (e) => {
-    e.preventDefault(); const h = locate(e);
-    if (h?.note) { h.st.notes.splice(h.st.notes.indexOf(h.note), 1); commitNotes(); drawRoll(false); }
-  });
+  c.addEventListener('contextmenu', (e) => e.preventDefault());
+  c.addEventListener('mouseleave', () => { S.roll.hover = null; });
   let velTimer = null;
   c.addEventListener('wheel', (e) => {
     const h = locate(e); if (!h?.note || e.ctrlKey) return;
@@ -989,6 +993,7 @@ async function boot() {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(false); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateClip(); }
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.roll.hover && S.roll.notes?.includes(S.roll.hover)) { e.preventDefault(); S.roll.notes.splice(S.roll.notes.indexOf(S.roll.hover), 1); S.roll.hover = null; commitNotes(); drawRoll(false); }
     else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel.clip) { e.preventDefault(); cmd({ cmd: 'remove_clip', clip: S.sel.clip }); }
     else if (e.key === 'Home') seek(0);
     else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && S.sel.clip) splitClip();

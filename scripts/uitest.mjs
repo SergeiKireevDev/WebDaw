@@ -88,6 +88,31 @@ try {
     p2 = (await state()).project; notes = p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes;
     check('dragging a note moves it', notes.some((n) => n.start === before + 960), JSON.stringify(notes.map((n) => n.start)));
   }
+  // Cmd+drag on a note's right edge sets a length that is off the grid
+  {
+    const n1 = notes.find((n) => n.start === 1200) || notes[notes.length - 1];
+    const endX = roll.x + 54 + (n1.start + n1.length) / 960 * 90 - 2;
+    await mouse('mousePressed', endX, roll.y + 90);
+    for (let i = 1; i <= 5; i++) await mouse('mouseMoved', endX + i * 2.6, roll.y + 90, { modifiers: 4 });
+    await mouse('mouseReleased', endX + 13, roll.y + 90, { modifiers: 4 }); await sleep(450);
+    p2 = (await state()).project; notes = p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes;
+    const n2 = notes.find((n) => n.start === n1.start && n.pitch === n1.pitch);
+    check('Cmd+drag resizes a note off the grid', !!n2 && n2.length > n1.length && n2.length % 120 !== 0, n2 ? `${n1.length} → ${n2.length} ticks` : 'note lost');
+    // right-click removes it
+    const before = notes.length;
+    await mouse('mousePressed', roll.x + 54 + n1.start / 960 * 90 + 5, roll.y + 90, { button: 'right', buttons: 2 });
+    await mouse('mouseReleased', roll.x + 54 + n1.start / 960 * 90 + 5, roll.y + 90, { button: 'right', buttons: 2 }); await sleep(450);
+    p2 = (await state()).project; notes = p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes;
+    check('right-click removes a note', notes.length === before - 1, `${before} → ${notes.length} notes`);
+    // Ctrl+click (trackpad right-click on a Mac) removes one too
+    const n3 = notes[0];
+    if (n3) {
+      await mouse('mousePressed', roll.x + 54 + n3.start / 960 * 90 + 5, roll.y + 60, { modifiers: 2 });
+      await mouse('mouseReleased', roll.x + 54 + n3.start / 960 * 90 + 5, roll.y + 60, { modifiers: 2 }); await sleep(450);
+      p2 = (await state()).project;
+      check('Ctrl+click removes a note', p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes.length === notes.length - 1);
+    }
+  }
   await shot('2-piano-roll');
 
   // drag the clip later on the timeline, grabbing it wherever the current zoom puts it
