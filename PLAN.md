@@ -2,7 +2,7 @@
 
 A server-based digital audio workstation that is fast, renders at professional quality, and can be driven equally by humans (web UI) and agents (MCP, REST, CLI).
 
-Status: draft for review, 2026-12-08.
+Status: phases 1 to 7 built on 2026-12-09, with the gaps listed under "Build status" below. See README.md for how to run it.
 
 ## Core idea
 
@@ -103,6 +103,23 @@ Conventions:
 | 6 | Audio tracks | Import, recording, time-stretch, comping, peak caching | A recorded vocal is edited, stretched and mixed with MIDI tracks |
 | 7 | Devices and mastering | EQ, compressor, reverb, delay, limiter, automation lanes, sends and buses, mastering-grade export | A full track is mixed and exported to a loudness target using built-ins only |
 | 8 | Later | WASM local preview, multi-user sessions, MIDI controllers | Not scheduled |
+
+## Build status (2026-12-09)
+
+| # | Phase | State | Built | Not built |
+|---|---|---|---|---|
+| 1 | Core | Done | Document model, 23 commands, atomic batches, revisions, actor-scoped undo, project-folder persistence | |
+| 2 | Engine v0 | Done | Parallel graph, synth, drums, sampler, sample-accurate scheduling, latency compensation, deterministic offline render, audio-quality tests | |
+| 3 | Agent surface | Done | 10 tools over MCP (HTTP and stdio), REST and CLI; `/llms.txt`, `/openapi.json`; render, analyze, screenshot | |
+| 4 | Web UI and streaming | Done | Arrangement, piano roll, device panels, mixer strips, history, command palette, live sync, audio streamed to an AudioWorklet | |
+| 5 | Plugin hosting | Partly | CLAP on Linux: scan, parameters, notes, automation, latency, sidechain input; each instance sandboxed in a child process with crash and hang isolation | VST3, LV2, plugin state blobs, plugin GUIs. Tested only against this repository's own test plugins: no third-party CLAP plugin was available on the build machine |
+| 6 | Audio tracks | Mostly | WAV import and upload, browser recording, waveform peaks (cached), gain, offset, transpose, WSOLA time-stretch, fades, split and mute for comping | Take lanes and a comping UI; a higher-grade stretch engine (the plan named Signalsmith Stretch; WSOLA was written instead) |
+| 7 | Devices and mastering | Done | EQ, compressor, reverb, delay, chorus, saturator, filter, width, limiter; sends and buses; automation lanes in API and UI; dithered export, stems, loudness and true-peak measurement with a true-peak ceiling | |
+| 8 | Later | Small part | MIDI keyboard input (live playing only); several clients can share one session | WASM local preview, accounts and permissions, MIDI recording into clips |
+
+The phase 5 "done when" (a third-party instrument and effect load, automate and render offline) is met for the test plugins only, and the phase 6 one (a recorded vocal edited, stretched and mixed) was exercised with Chromium's synthetic microphone, not a real voice.
+
+Measured on the test track (72 bars, 11 tracks, 2:48): a 24-bit render at 2x oversampling takes about 10 s (16x real time) and is bit-identical from run to run; integrated loudness -11.9 LUFS, true peak -1.00 dBTP.
 
 The agent surface comes before the UI on purpose: it forces the command set to be complete, and the UI then reuses it.
 
