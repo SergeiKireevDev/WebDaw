@@ -114,6 +114,16 @@ impl Store {
 
     /// Fill in details that need the file system (audio clip length from the file).
     fn prepare(&self, cmd: &Value, project: &Project) -> Value {
+        if let Some(z) = cmd.get("zones").and_then(|z| z.as_object()) {
+            if let Some(folder) = z.get("folder").and_then(|f| f.as_str()) {
+                // on failure the command is left as is and reports the folder problem itself
+                if let Ok(paths) = crate::commands::folder_zones(&self.dir, folder, z.get("match").and_then(|m| m.as_str())) {
+                    let mut cmd = cmd.clone();
+                    cmd["zones"] = json!(paths);
+                    return cmd;
+                }
+            }
+        }
         if cmd.get("cmd").and_then(|c| c.as_str()) != Some("add_audio_clip") || cmd.get("length").is_some() {
             return cmd.clone();
         }

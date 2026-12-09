@@ -651,7 +651,9 @@ pub fn resample(input: &[Frame], from_sr: f64, to_sr: f64) -> Vec<Frame> {
     let mut out = vec![[0.0; 2]; out_len];
     let beta = 10.0;
     let i0b = bessel_i0(beta);
-    for (i, o) in out.iter_mut().enumerate() {
+    // every output sample is independent, so this runs on all cores with identical results
+    use rayon::prelude::*;
+    out.par_iter_mut().enumerate().for_each(|(i, o)| {
         let pos = i as f64 / ratio;
         let base = pos.floor() as isize;
         let mut l = 0.0;
@@ -671,7 +673,7 @@ pub fn resample(input: &[Frame], from_sr: f64, to_sr: f64) -> Vec<Frame> {
             r += c * input[k as usize][1];
         }
         *o = [l, r];
-    }
+    });
     out
 }
 

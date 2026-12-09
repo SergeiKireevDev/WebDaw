@@ -150,7 +150,7 @@ fn build() -> Vec<DeviceSpec> {
         DeviceSpec {
             kind: "sampler",
             instrument: true,
-            desc: "Plays a WAV file pitched by note (16-tap sinc interpolation). Set the file with the device's `sample` field, a path relative to the project folder.",
+            desc: "Plays WAV files pitched by note (16-tap sinc interpolation). One file: set the device's `sample` field and the `root` param. Multi-sampled instrument: set `zones` (key ranges, velocity layers, round robin), e.g. {\"zones\":{\"folder\":\"samples/piano\"}} maps a folder using the note names and velocity layers in the file names; `root` is then ignored.",
             params: vec![
                 p("root", 0.0, 127.0, 60.0, "note", "MIDI note at which the sample plays at original pitch"),
                 p("tune", -100.0, 100.0, 0.0, "cents", "Fine tune"),

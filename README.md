@@ -54,7 +54,9 @@ daw call render '{}'      # writes a WAV and returns loudness, peaks, band balan
 - **Engine**: 64-bit float, sample-accurate note timing, latency compensation across the whole
   graph, sidechain, sends and buses, solo and stems, tracks processed in parallel. Renders are
   deterministic: the same project always produces the same file.
-- **Devices**: synth (band-limited oscillators, 2× oversampled), drum machine, sampler, EQ,
+- **Devices**: synth (band-limited oscillators, 2× oversampled), drum machine, sampler
+  (single file, or multi-sampled with key zones, velocity layers and round robin; a folder of
+  WAVs is mapped from the note names and layers in its file names), EQ,
   compressor, reverb, delay, chorus, saturator (4× oversampled), filter, stereo width, gain,
   lookahead limiter.
 - **Export**: WAV at 16/24-bit or 32-bit float with TPDF dither, optional 2× or 4× engine
@@ -76,7 +78,7 @@ daw call render '{}'      # writes a WAV and returns loudness, peaks, band balan
 ## Tests
 
 ```sh
-cargo test --release                     # 22 tests
+cargo test --release                     # 23 tests
 node scripts/uitest.mjs "http://127.0.0.1:7899/?token=<token>" target/ui   # 25 browser checks
 ```
 
@@ -105,6 +107,10 @@ against a scratch project, never one you care about.
 - **Recording alignment is estimated** from the browser's reported latency; nudge a take with
   Alt-drag if it sits early or late.
 - **MIDI keyboard input plays live** but is not yet recorded into clips.
+- **Samples are held in memory as 64-bit float at the engine rate**, so a large multi-sampled
+  instrument costs RAM (a 65 MB piano uses about 0.4 GB, and as much again the first time it
+  is rendered at 2×). The first load of a big instrument takes a few seconds.
+- **The sampler has no loop points, release samples or per-zone envelopes.**
 - **Single tempo and time signature per project.**
 - **Single user per server.** Several clients can share a session and see each other's edits,
   but there are no accounts or per-user permissions; anyone with the token has full access.

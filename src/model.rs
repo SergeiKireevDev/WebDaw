@@ -76,6 +76,30 @@ pub struct Device {
     /// Audio file path for the sampler, relative to the project folder.
     #[serde(default)]
     pub sample: Option<String>,
+    /// Multi-sample map for the sampler. When non-empty it replaces `sample`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<Zone>,
+}
+
+/// One sample in a sampler's key/velocity map. Zones that overlap are played in rotation
+/// (round robin).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Zone {
+    /// WAV path relative to the project folder.
+    pub path: String,
+    /// MIDI note at which the file plays at its recorded pitch.
+    pub root: u8,
+    /// Key range, inclusive.
+    pub lo: u8,
+    pub hi: u8,
+    /// Velocity range, inclusive.
+    pub vel_lo: u8,
+    pub vel_hi: u8,
+    #[serde(default)]
+    pub gain_db: f64,
+    /// Fine tune in cents.
+    #[serde(default)]
+    pub tune: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

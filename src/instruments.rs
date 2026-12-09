@@ -10,6 +10,19 @@ pub struct AudioData {
     pub sample_rate: f64,
 }
 
+/// A loaded sampler zone.
+#[derive(Clone)]
+pub struct SampleZone {
+    pub data: Arc<AudioData>,
+    pub root: f64,
+    pub lo: u8,
+    pub hi: u8,
+    pub vel_lo: u8,
+    pub vel_hi: u8,
+    pub gain: f64,
+    pub tune: f64,
+}
+
 pub trait Instrument: Send + Sync {
     fn set_param(&mut self, name: &str, v: f64);
     fn note_on(&mut self, pitch: u8, vel: u8);
@@ -21,6 +34,8 @@ pub trait Instrument: Send + Sync {
     /// Add output into `out`.
     fn process(&mut self, out: &mut [Frame]);
     fn set_sample(&mut self, _sample: Option<Arc<AudioData>>) {}
+    /// Replace the sampler's key/velocity map.
+    fn set_zones(&mut self, _zones: Vec<SampleZone>) {}
     /// Project tempo, for devices that sync to it.
     fn set_tempo(&mut self, _bpm: f64) {}
     /// Output delay in samples, reported for latency compensation.
@@ -830,11 +845,17 @@ struct SampleVoice {
     env: Adsr,
     vel: f64,
     prev: f64,
+    data: Arc<AudioData>,
 }
 
 pub struct Sampler {
     sr: f64,
+    /// Single-sample mode: one file across the keyboard, pitched from the `root` param.
     sample: Option<Arc<AudioData>>,
+    /// Multi-sample mode: used instead of `sample` when non-empty.
+    zones: Vec<SampleZone>,
+    /// Round-robin counter per key.
+    rr: [u8; 128],
     voices: Vec<SampleVoice>,
     root: f64,
     tune: f64,
@@ -848,6 +869,8 @@ impl Sampler {
         Sampler {
             sr,
             sample: None,
+            zones: vec![],
+            rr: [0; 128],
             voices: vec![],
             root: 60.0,
             tune: 0.0,
@@ -855,6 +878,24 @@ impl Sampler {
             env: AdsrParams { attack: 0.001, decay: 0.1, sustain: 1.0, release: 0.1 },
             level: 1.0,
         }
+    }
+
+    /// The zone to play for a note: among zones covering the key and velocity, rotate; if the
+    /// key is outside every zone, use the one with the nearest root so no note is ever silent.
+    fn pick_zone(&mut self, pitch: u8, vel: u8) -> Option<usize> {
+        let p = pitch.min(127);
+        let hits: Vec<usize> = (0..self.zones.len()).filter(|&i| { let z = &self.zones[i]; z.lo <= p && p <= z.hi && z.vel_lo <= vel && vel <= z.vel_hi }).collect();
+        if !hits.is_empty() {
+            let k = self.rr[p as usize] as usize;
+            self.rr[p as usize] = self.rr[p as usize].wrapping_add(1);
+            return Some(hits[k % hits.len()]);
+        }
+        let in_vel = |z: &SampleZone| z.vel_lo <= vel && vel <= z.vel_hi;
+        let any_vel = self.zones.iter().any(in_vel);
+        (0..self.zones.len()).filter(|&i| !any_vel || in_vel(&self.zones[i])).min_by(|&a, &b| {
+            let d = |i: usize| (self.zones[i].root - p as f64).abs();
+            d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
+        })
     }
 }
 
@@ -874,16 +915,21 @@ impl Instrument for Sampler {
     }
 
     fn note_on(&mut self, pitch: u8, vel: u8) {
-        if self.sample.is_none() {
-            return;
-        }
-        if self.voices.len() >= 24 {
+        let (data, root, tune, gain) = if self.zones.is_empty() {
+            let Some(s) = self.sample.clone() else { return };
+            (s, self.root, 0.0, 1.0)
+        } else {
+            let Some(i) = self.pick_zone(pitch, vel) else { return };
+            let z = &self.zones[i];
+            (z.data.clone(), z.root, z.tune, z.gain)
+        };
+        if self.voices.len() >= 32 {
             self.voices.remove(0);
         }
-        let rate = 2f64.powf((pitch as f64 - self.root + self.tune / 100.0) / 12.0);
+        let rate = 2f64.powf((pitch as f64 - root + (self.tune + tune) / 100.0) / 12.0);
         let mut env = Adsr::default();
         env.gate_on();
-        self.voices.push(SampleVoice { pitch, pos: 0.0, rate, env, vel: vel as f64 / 127.0, prev: 0.0 });
+        self.voices.push(SampleVoice { pitch, pos: 0.0, rate, env, vel: vel as f64 / 127.0 * gain, prev: 0.0, data });
     }
 
     fn note_off(&mut self, pitch: u8) {
@@ -905,6 +951,7 @@ impl Instrument for Sampler {
 
     fn reset(&mut self) {
         self.voices.clear();
+        self.rr = [0; 128];
     }
 
     fn set_sample(&mut self, sample: Option<Arc<AudioData>>) {
@@ -912,13 +959,18 @@ impl Instrument for Sampler {
         self.sample = sample;
     }
 
+    fn set_zones(&mut self, zones: Vec<SampleZone>) {
+        self.voices.clear();
+        self.rr = [0; 128];
+        self.zones = zones;
+    }
+
     fn process(&mut self, out: &mut [Frame]) {
-        let Some(sample) = self.sample.clone() else { return };
         let table = sinc_table();
-        let data = &sample.frames;
-        let end = data.len() as f64;
         let n = out.len() as f64;
         for v in self.voices.iter_mut() {
+            let data = &v.data.frames;
+            let end = data.len() as f64;
             let target = v.env.advance(&self.env, self.sr, n);
             let step = (target - v.prev) / n;
             let mut a = v.prev;

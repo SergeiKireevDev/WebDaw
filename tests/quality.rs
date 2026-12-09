@@ -332,3 +332,60 @@ fn audio_clips_stretch_split_and_mute() {
 fn peak_of(frames: &[[f64; 2]]) -> f64 {
     frames.iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()))
 }
+
+#[test]
+fn sampler_maps_keys_velocity_layers_and_round_robin() {
+    use daw::commands::{folder_zones, parse_sample_name};
+    assert_eq!(parse_sample_name("samples/FMPiano_C3_vl2.wav"), (Some(48), Some(2)));
+    assert_eq!(parse_sample_name("chimes_A#3_ff_rr1.wav"), (Some(58), Some(6)));
+    assert_eq!(parse_sample_name("clap-solo.wav"), (None, None));
+
+    // each file holds a different marker frequency so the render shows which one played
+    let dir = std::env::temp_dir().join(format!("daw-sampler-{}", std::process::id()));
+    for (name, hz) in [("tone_A2_vl1.wav", 500.0), ("tone_A3_vl1.wav", 700.0), ("tone_A2_vl2.wav", 900.0), ("tone_A3_vl2.wav", 1100.0)] {
+        sine_wav(&dir, name, hz, 1.0);
+    }
+    let paths = folder_zones(&dir, "audio", Some("tone")).unwrap();
+    assert_eq!(paths.len(), 4);
+    let play = |zones: Value, note: &str, vel: u32, count: usize| {
+        let notes: Vec<String> = (0..count).map(|i| format!("{note} 1.{}.0 1/8 v{vel}", i + 1)).collect();
+        let p = project(json!([
+            {"cmd":"set_project","tempo":120},
+            {"cmd":"add_track","name":"Keys","instrument":"sampler","zones":zones},
+            {"cmd":"add_clip","track":"keys","start":"1.1.0","length":"1b","notes":notes.join("; ")},
+        ]));
+        let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(&p) };
+        (render(&p, &dir, &o), p)
+    };
+    // frequency of the note that starts at beat `b` (0-based), from zero crossings over 200 ms
+    let freq = |r: &daw::render::Rendered, b: usize| cycles(&r.frames[b * 24000 + 480..b * 24000 + 480 + 9600]) as f64 * 5.0;
+    let near = |got: f64, want: f64| (got - want).abs() <= 10.0;
+
+    let (r, p) = play(json!(paths), "A2", 40, 1);
+    let z = &p.track("keys").unwrap().instrument.as_ref().unwrap().zones;
+    // A2 = 45 and A3 = 57 split at 51; two layers split velocity at 63/64
+    assert_eq!(z.iter().map(|z| (z.root, z.lo, z.hi, z.vel_lo, z.vel_hi)).collect::<Vec<_>>(), vec![(45, 0, 51, 1, 63), (45, 0, 51, 64, 127), (57, 52, 127, 1, 63), (57, 52, 127, 64, 127)]);
+    assert!(near(freq(&r, 0), 500.0), "soft A2 should play the soft A2 file, got {} Hz", freq(&r, 0));
+    let (r, _) = play(json!(paths), "A2", 110, 1);
+    assert!(near(freq(&r, 0), 900.0), "loud A2 should play the loud A2 file, got {} Hz", freq(&r, 0));
+    let (r, _) = play(json!(paths), "A3", 110, 1);
+    assert!(near(freq(&r, 0), 1100.0), "loud A3 should play the loud A3 file, got {} Hz", freq(&r, 0));
+    // C4 is in the A3 zone, three semitones above its root
+    let (r, _) = play(json!(paths), "C4", 40, 1);
+    let want = 700.0 * 2f64.powf(3.0 / 12.0);
+    assert!(near(freq(&r, 0), want), "C4 should be the A3 file pitched up, got {} Hz, expected {want:.0}", freq(&r, 0));
+
+    // two zones on the same key and velocity alternate
+    let rr = json!([{"path":"audio/tone_A2_vl1.wav","lo":"A2","hi":"A2","vel_lo":1,"vel_hi":127}, {"path":"audio/tone_A3_vl1.wav","root":"A2","lo":"A2","hi":"A2","vel_lo":1,"vel_hi":127}]);
+    let (r, _) = play(rr, "A2", 100, 4);
+    let seq: Vec<f64> = (0..4).map(|b| freq(&r, b)).collect();
+    assert!(near(seq[0], 500.0) && near(seq[1], 700.0) && near(seq[2], 500.0) && near(seq[3], 700.0), "round robin order was {seq:?}");
+
+    // the single-sample mode still works, and bad zones are rejected with a reason
+    let mut p = project(json!([{"cmd":"add_track","name":"One","instrument":"sampler","sample":"audio/tone_A2_vl1.wav"}]));
+    let err = apply_command(&mut p, &json!({"cmd":"set_device","device":"one/sampler","zones":[{"path":"audio/x.wav","low":"C2"}]})).unwrap_err();
+    assert!(err.contains("no field \"low\""), "{err}");
+    let err = apply_command(&mut p, &json!({"cmd":"set_device","device":"one/sampler","zones":[{"path":"audio/x.wav","lo":"C4","hi":"C2"}]})).unwrap_err();
+    assert!(err.contains("empty range"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

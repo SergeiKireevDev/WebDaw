@@ -39,6 +39,8 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("name", "string", true, "Display name; the id is derived from it (\"Lead Synth\" -> lead-synth)"),
             f("kind", "string", false, "instrument (default), audio or bus"),
             f("instrument", "string", false, "Instrument kind for instrument tracks: synth (default), drums, sampler"),
+            f("sample", "string", false, "Sampler: one WAV path"),
+            f("zones", "array|object", false, "Sampler: multi-sample map, see add_device"),
             f("preset", "string", false, "Instrument preset name (see describe device:<kind>)"),
             f("params", "object", false, "Instrument param overrides"),
             f("volume_db", "number", false, "Fader, dB"),
@@ -66,6 +68,7 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("params", "object", false, "Param overrides; enum params accept labels, e.g. {\"mode\":\"tube\"}"),
             f("sidechain", "string", false, "Track id that keys this device (compressor)"),
             f("sample", "string", false, "WAV path relative to the project folder (sampler)"),
+            f("zones", "array|object", false, "Sampler key/velocity map: an array of zones, or {\"folder\":\"samples/piano\",\"match\":\"optional text\"} to map every WAV in a folder. A zone is a path string or {path, root, lo, hi, vel_lo, vel_hi, layer, gain_db, tune}. Root note and velocity layer are read from file names (C3, F#2, vl2, v3, pp..fff) when not given; key ranges split halfway between roots and velocity layers share 1..127 evenly; zones that overlap alternate (round robin). null or [] clears"),
             f("index", "integer", false, "Position in the effect chain; default end"),
         ], r#"{"cmd":"add_device","track":"pad","kind":"compressor","preset":"pump","sidechain":"drums"}"#),
         c("remove_device", "Remove a device.", vec![f("device", "id", true, "Device id, e.g. pad/reverb")], r#"{"cmd":"remove_device","device":"pad/reverb"}"#),
@@ -76,6 +79,7 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("bypass", "bool", false, ""),
             f("sidechain", "string|null", false, "Key track id"),
             f("sample", "string|null", false, "Sample path"),
+            f("zones", "array|object|null", false, "Sampler key/velocity map: an array of zones, or {\"folder\":\"samples/piano\",\"match\":\"optional text\"} to map every WAV in a folder. A zone is a path string or {path, root, lo, hi, vel_lo, vel_hi, layer, gain_db, tune}. Root note and velocity layer are read from file names (C3, F#2, vl2, v3, pp..fff) when not given; key ranges split halfway between roots and velocity layers share 1..127 evenly; zones that overlap alternate (round robin). null or [] clears"),
             f("index", "integer", false, "Move within the effect chain"),
         ], r#"{"cmd":"set_device","device":"bass/synth","params":{"cutoff":900,"resonance":0.3}}"#),
         c("set_send", "Send a track's post-fader signal to a bus. Sets the level if the send exists.", vec![
@@ -279,7 +283,7 @@ fn make_device(p: &Project, track_id: &str, kind: &str, o: &Map<String, Value>) 
         let hint = suggest(kind, kinds.iter()).map(|s| format!("; did you mean \"{s}\"")).unwrap_or_default();
         format!("unknown device kind \"{kind}\"{hint}. Kinds: {}", kinds.join(", "))
     })?;
-    let mut d = Device { id: unique_id(&format!("{track_id}/{}", if kind.starts_with("clap:") { crate::clap_host::short_name(kind) } else { kind.to_string() }), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
+    let mut d = Device { id: unique_id(&format!("{track_id}/{}", if kind.starts_with("clap:") { crate::clap_host::short_name(kind) } else { kind.to_string() }), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![] };
     apply_device_fields(p, &mut d, o)?;
     Ok(d)
 }
@@ -318,7 +322,143 @@ fn apply_device_fields(p: &Project, d: &mut Device, o: &Map<String, Value>) -> R
     if o.contains_key("sample") {
         d.sample = opt_str(o, "sample")?.map(safe_path).transpose()?;
     }
+    if let Some(z) = o.get("zones") {
+        if d.kind != "sampler" {
+            return Err(format!("\"zones\" applies to the sampler; {} is a {}", d.id, d.kind));
+        }
+        d.zones = parse_zones(z)?;
+    }
     Ok(())
+}
+
+/// Root note and velocity layer encoded in a sample file name, e.g. "FMPiano_C3_vl2.wav".
+pub fn parse_sample_name(path: &str) -> (Option<u8>, Option<u32>) {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map(|x| x.0).unwrap_or(name);
+    let mut root = None;
+    let mut layer = None;
+    for tok in stem.split(|c: char| !(c.is_ascii_alphanumeric() || c == '#')) {
+        let t = tok.to_ascii_lowercase();
+        let b = t.as_bytes();
+        // note name: letter, optional accidental, one octave digit
+        let is_note = (b.len() == 2 || b.len() == 3) && (b'a'..=b'g').contains(&b[0]) && b[b.len() - 1].is_ascii_digit() && (b.len() == 2 || b[1] == b'#' || b[1] == b'b' || b[1] == b's');
+        if is_note && root.is_none() {
+            let fixed = format!("{}{}", t[..1].to_ascii_uppercase(), t[1..].replace('s', "#"));
+            root = parse_pitch(&fixed).ok();
+            continue;
+        }
+        let num = |p: &str| t.strip_prefix(p).filter(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit())).and_then(|r| r.parse::<u32>().ok());
+        if let Some(n) = num("vl").or_else(|| num("vel")).or_else(|| num("v")) {
+            layer = Some(n);
+        } else if let Some(i) = ["ppp", "pp", "p", "mp", "mf", "f", "ff", "fff"].iter().position(|d| *d == t) {
+            layer = Some(i as u32);
+        } else if let Some(i) = ["soft", "medium", "loud"].iter().position(|d| *d == t) {
+            layer = Some(i as u32);
+        }
+    }
+    (root, layer)
+}
+
+/// The WAV files in a project folder (optionally only those whose name contains `filter`),
+/// as project-relative paths in name order.
+pub fn folder_zones(project_dir: &std::path::Path, folder: &str, filter: Option<&str>) -> R<Vec<String>> {
+    let folder = safe_path(folder)?;
+    let rd = std::fs::read_dir(project_dir.join(&folder)).map_err(|e| format!("cannot read folder \"{folder}\": {e}"))?;
+    let want = filter.map(|f| f.to_ascii_lowercase());
+    let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.to_ascii_lowercase().ends_with(".wav") && want.as_ref().map(|w| n.to_ascii_lowercase().contains(w)).unwrap_or(true)).collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("no matching .wav files in \"{folder}\""));
+    }
+    Ok(names.into_iter().map(|n| format!("{folder}/{n}")).collect())
+}
+
+fn parse_zones(v: &Value) -> R<Vec<Zone>> {
+    let list = match v {
+        Value::Null => return Ok(vec![]),
+        Value::Array(a) => a,
+        Value::Object(o) if o.contains_key("folder") => return Err("a zones folder can only be resolved by a running server or `daw call`; pass an array of zones here".into()),
+        _ => return Err("\"zones\" must be an array of zones, {\"folder\":...}, or null".into()),
+    };
+    if list.len() > 512 {
+        return Err("at most 512 zones".into());
+    }
+    struct Raw {
+        path: String,
+        root: u8,
+        lo: Option<u8>,
+        hi: Option<u8>,
+        vel: (Option<u8>, Option<u8>),
+        layer: Option<u32>,
+        gain_db: f64,
+        tune: f64,
+    }
+    let pitch = |o: &Map<String, Value>, k: &str| -> R<Option<u8>> {
+        match o.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => parse_pitch(s).map(Some),
+            Some(Value::Number(n)) => n.as_u64().filter(|n| *n <= 127).map(|n| Some(n as u8)).ok_or_else(|| format!("zone \"{k}\" must be a note name or 0..127")),
+            Some(_) => Err(format!("zone \"{k}\" must be a note name or 0..127")),
+        }
+    };
+    let mut raw = vec![];
+    for item in list {
+        let empty = Map::new();
+        let (path, o) = match item {
+            Value::String(s) => (s.as_str(), &empty),
+            Value::Object(o) => (o.get("path").and_then(|p| p.as_str()).ok_or("each zone needs a \"path\"")?, o),
+            _ => return Err("each zone must be a path string or an object with \"path\"".into()),
+        };
+        const KEYS: [&str; 9] = ["path", "root", "lo", "hi", "vel_lo", "vel_hi", "layer", "gain_db", "tune"];
+        if let Some(bad) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(format!("zone has no field \"{bad}\". Fields: {}", KEYS.join(", ")));
+        }
+        let path = safe_path(path)?;
+        let (name_root, name_layer) = parse_sample_name(&path);
+        let vel = |k: &str| opt_f64(o, k, 1.0, 127.0).map(|v| v.map(|x| x.round() as u8));
+        raw.push(Raw {
+            root: pitch(o, "root")?.or(name_root).unwrap_or(60),
+            lo: pitch(o, "lo")?,
+            hi: pitch(o, "hi")?,
+            vel: (vel("vel_lo")?, vel("vel_hi")?),
+            layer: opt_f64(o, "layer", 0.0, 1000.0)?.map(|l| l as u32).or(name_layer),
+            gain_db: opt_f64(o, "gain_db", -60.0, 36.0)?.unwrap_or(0.0),
+            tune: opt_f64(o, "tune", -100.0, 100.0)?.unwrap_or(0.0),
+            path,
+        });
+    }
+    // velocity: zones without an explicit range share 1..127 evenly by layer, softest first
+    let mut layers: Vec<u32> = raw.iter().filter(|r| r.vel == (None, None)).filter_map(|r| r.layer).collect();
+    layers.sort();
+    layers.dedup();
+    let vels: Vec<(u8, u8)> = raw
+        .iter()
+        .map(|r| match (r.vel, r.layer.and_then(|l| layers.iter().position(|x| *x == l))) {
+            ((None, None), Some(i)) if layers.len() > 1 => ((i * 127 / layers.len() + 1) as u8, ((i + 1) * 127 / layers.len()) as u8),
+            ((lo, hi), _) => (lo.unwrap_or(1), hi.unwrap_or(127)),
+        })
+        .collect();
+    // keys: within one velocity range, split halfway between neighbouring roots
+    let mut zones = vec![];
+    for (i, r) in raw.iter().enumerate() {
+        let mut roots: Vec<u8> = raw.iter().zip(&vels).filter(|(o, v)| **v == vels[i] && o.lo.is_none() && o.hi.is_none()).map(|(o, _)| o.root).collect();
+        roots.sort();
+        roots.dedup();
+        let (auto_lo, auto_hi) = match roots.iter().position(|x| *x == r.root) {
+            Some(k) => (if k == 0 { 0 } else { (roots[k - 1] as u16 + r.root as u16) as u8 / 2 + 1 }, if k + 1 == roots.len() { 127 } else { ((r.root as u16 + roots[k + 1] as u16) / 2) as u8 }),
+            None => (0, 127),
+        };
+        let (lo, hi) = match (r.lo, r.hi) {
+            (None, None) => (auto_lo, auto_hi),
+            (lo, hi) => (lo.unwrap_or(0), hi.unwrap_or(127)),
+        };
+        let (vel_lo, vel_hi) = vels[i];
+        if lo > hi || vel_lo > vel_hi {
+            return Err(format!("zone {} has an empty range (keys {lo}..{hi}, velocity {vel_lo}..{vel_hi})", r.path));
+        }
+        zones.push(Zone { path: r.path.clone(), root: r.root, lo, hi, vel_lo, vel_hi, gain_db: r.gain_db, tune: r.tune });
+    }
+    Ok(zones)
 }
 
 /// Project-relative paths only: no absolute paths and no "..".
@@ -562,12 +702,12 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
                 let ik = opt_str(o, "instrument")?.unwrap_or("synth");
                 let spec = devices::spec(ik).filter(|s| s.instrument).ok_or_else(|| format!("\"{ik}\" is not an instrument; use synth, drums, sampler or an installed clap:<id> instrument"))?;
                 let mut sub = Map::new();
-                for k in ["preset", "params"] {
+                for k in ["preset", "params", "sample", "zones"] {
                     if let Some(v) = o.get(k) {
                         sub.insert(k.to_string(), v.clone());
                     }
                 }
-                let mut d = Device { id: format!("{id}/{}", if ik.starts_with("clap:") { crate::clap_host::short_name(ik) } else { ik.to_string() }), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None };
+                let mut d = Device { id: format!("{id}/{}", if ik.starts_with("clap:") { crate::clap_host::short_name(ik) } else { ik.to_string() }), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![] };
                 apply_device_fields(p, &mut d, &sub)?;
                 t.instrument = Some(d);
             } else if o.contains_key("instrument") || o.contains_key("preset") || o.contains_key("params") {

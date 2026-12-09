@@ -1,3 +1,4 @@
 /target
 /projects/*/renders
 .token
+/projects/*/samples/**/*.wav

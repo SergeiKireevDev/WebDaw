@@ -32,6 +32,7 @@ struct RtInst {
     kind: String,
     dev: Box<dyn Instrument>,
     sample: Option<String>,
+    zones: Vec<Zone>,
 }
 
 struct RtTrack {
@@ -173,10 +174,7 @@ impl Engine {
             return a.clone();
         }
         let full = self.dir.join(path);
-        let loaded = crate::wav::read(&full).ok().map(|(frames, file_sr)| {
-            let frames = resample(&frames, file_sr as f64, self.sr);
-            Arc::new(AudioData { frames, sample_rate: self.sr })
-        });
+        let loaded = load_shared(&full, self.sr);
         self.audio.insert(path.to_string(), loaded.clone());
         loaded
     }
@@ -253,7 +251,7 @@ impl Engine {
                     let keep = rt.inst.as_ref().map(|i| i.id == d.id && i.kind == d.kind).unwrap_or(false);
                     if !keep {
                         let seed = hash_str(&d.id);
-                        rt.inst = create_instrument(&d.kind, sr, seed).map(|dev| RtInst { id: d.id.clone(), kind: d.kind.clone(), dev, sample: None });
+                        rt.inst = create_instrument(&d.kind, sr, seed).map(|dev| RtInst { id: d.id.clone(), kind: d.kind.clone(), dev, sample: None, zones: vec![] });
                         rt.pending_off.clear();
                     }
                     let sample = if d.sample != rt.inst.as_ref().and_then(|i| i.sample.clone()) {
@@ -261,7 +259,24 @@ impl Engine {
                     } else {
                         None
                     };
+                    let zones = if rt.inst.as_ref().map(|i| i.zones != d.zones).unwrap_or(false) {
+                        let loaded: Vec<crate::instruments::SampleZone> = d
+                            .zones
+                            .iter()
+                            .filter_map(|z| {
+                                let data = self.load_audio(&z.path)?;
+                                Some(crate::instruments::SampleZone { data, root: z.root as f64, lo: z.lo, hi: z.hi, vel_lo: z.vel_lo, vel_hi: z.vel_hi, gain: db_to_gain(z.gain_db), tune: z.tune })
+                            })
+                            .collect();
+                        Some(loaded)
+                    } else {
+                        None
+                    };
                     if let Some(inst) = rt.inst.as_mut() {
+                        if let Some(z) = zones {
+                            inst.dev.set_zones(z);
+                            inst.zones = d.zones.clone();
+                        }
                         inst.dev.set_tempo(project.tempo);
                         for (k, v) in &d.params {
                             inst.dev.set_param(k, *v);
@@ -771,6 +786,26 @@ fn seamless_edges(track: &Track, clip: &crate::model::Clip, tempo: f64) -> (bool
         }
     }
     (before, after)
+}
+
+/// Decode a file and convert it to the engine rate, once per process: the live engine and
+/// every render share the result. A file that changes on disk is read again.
+fn load_shared(full: &std::path::Path, sr: f64) -> Option<Arc<AudioData>> {
+    type Key = (PathBuf, u64);
+    type Cache = std::sync::Mutex<HashMap<Key, (std::time::SystemTime, Arc<AudioData>)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mtime = std::fs::metadata(full).and_then(|m| m.modified()).ok()?;
+    let key = (full.to_path_buf(), sr.to_bits());
+    if let Some((t, data)) = cache.lock().unwrap().get(&key) {
+        if *t == mtime {
+            return Some(data.clone());
+        }
+    }
+    let (frames, file_sr) = crate::wav::read(full).ok()?;
+    let data = Arc::new(AudioData { frames: resample(&frames, file_sr as f64, sr), sample_rate: sr });
+    cache.lock().unwrap().insert(key, (mtime, data.clone()));
+    Some(data)
 }
 
 /// Cache key for a time-stretched copy of an audio file.

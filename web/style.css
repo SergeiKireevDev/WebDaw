@@ -113,3 +113,4 @@ pre.snip { background: #0b0a16; border: 1px solid var(--line); border-radius: 6p
 #auto-bar select { max-width: 260px; }
 #auto-wrap { flex: 1; min-height: 0; position: relative; }
 #auto { display: block; cursor: crosshair; }
+.dev .zonemap { display: block; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 4px; }

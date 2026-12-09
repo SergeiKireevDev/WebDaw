@@ -45,6 +45,9 @@ pub fn project_summary(p: &Project) -> String {
             if let Some(k) = &d.sample {
                 extra.push_str(&format!(" sample={k}"));
             }
+            if !d.zones.is_empty() {
+                extra.push_str(&format!(" zones={}", d.zones.len()));
+            }
             let diff = changed_params(d);
             let diff = if diff.is_empty() { String::new() } else { format!(" ({diff})") };
             s.push_str(&format!("  device {}{}{}\n", d.id, extra, diff));
@@ -127,6 +130,9 @@ pub fn device_text(d: &Device) -> String {
     }
     if let Some(k) = &d.sample {
         s.push_str(&format!("sample {k}\n"));
+    }
+    for z in &d.zones {
+        s.push_str(&format!("zone {} root {} keys {}..{} velocity {}..{}{}\n", z.path, crate::time::pitch_name(z.root), crate::time::pitch_name(z.lo), crate::time::pitch_name(z.hi), z.vel_lo, z.vel_hi, if z.gain_db != 0.0 { format!(" gain {} dB", fmt_num(z.gain_db)) } else { String::new() }));
     }
     if let Some(spec) = devices::spec(&d.kind) {
         for ps in &spec.params {

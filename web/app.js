@@ -598,8 +598,9 @@ function renderDevices() {
       <div class="opts">
         ${spec.presets.length ? `<select data-a="preset"><option value="">Preset…</option>${spec.presets.map((p) => `<option>${esc(p[0])}</option>`).join('')}</select>` : ''}
         ${d.kind === 'compressor' ? `<select data-a="sidechain" title="Sidechain key"><option value="">Sidechain: none</option>${others.map((x) => `<option value="${esc(x.id)}" ${d.sidechain === x.id ? 'selected' : ''}>Key: ${esc(x.name)}</option>`).join('')}</select>` : ''}
-        ${d.kind === 'sampler' ? `<span class="dim">${esc(d.sample || 'no sample')}</span>` : ''}
-      </div><div class="params"></div>`;
+        ${d.kind === 'sampler' ? `<span class="dim">${d.zones?.length ? d.zones.length + ' zones' : esc(d.sample || 'no sample')}</span><button class="btn small" data-a="mapfolder" title="Build a key and velocity map from the WAV files in a project folder">Map folder…</button>${d.zones?.length ? '<button class="btn small" data-a="clearzones">Clear map</button>' : ''}` : ''}
+      </div>${d.zones?.length ? '<canvas class="zonemap" title="Sample map: keys left to right (C0 to C8), velocity bottom to top"></canvas>' : ''}<div class="params"></div>`;
+    if (d.zones?.length) drawZoneMap(card.querySelector('.zonemap'), d.zones);
     const params = card.querySelector('.params');
     for (const p of spec.params) {
       const v = d.params[p.name] ?? p.default;
@@ -624,6 +625,14 @@ function renderDevices() {
       const a = e.target.dataset?.a; if (!a || e.target.tagName === 'SELECT') return;
       if (a === 'bypass') cmd({ cmd: 'set_device', device: d.id, bypass: !d.bypass });
       if (a === 'remove') cmd({ cmd: 'remove_device', device: d.id });
+      if (a === 'clearzones') cmd({ cmd: 'set_device', device: d.id, zones: null });
+      if (a === 'mapfolder') {
+        const folder = prompt('Folder inside the project that holds the WAV files (for example samples/fm-piano).\nNote names and velocity layers are read from the file names (C3, F#2, vl2, pp…ff).', 'samples/fm-piano');
+        if (!folder) return;
+        const match = prompt('Only use files whose name contains (leave empty for all):', '');
+        if (match === null) return;
+        cmd({ cmd: 'set_device', device: d.id, zones: match ? { folder, match } : { folder } });
+      }
       if (a === 'left') cmd({ cmd: 'set_device', device: d.id, index: fxIndex - 1 });
       if (a === 'right') cmd({ cmd: 'set_device', device: d.id, index: fxIndex + 1 });
     });
@@ -644,6 +653,19 @@ function renderDevices() {
     r.onchange = () => { S.sliderBusy = false; if (+r.value <= -60) { if (t.sends.some((s) => s.target === r.dataset.send)) cmd({ cmd: 'remove_send', track: t.id, target: r.dataset.send }); } else cmd({ cmd: 'set_send', track: t.id, target: r.dataset.send, gain_db: +r.value }); };
   });
   box.appendChild(add);
+}
+
+function drawZoneMap(cv, zones) {
+  const w = 318, h = 74; const g = sizeCanvas(cv, w, h);
+  const kx = (k) => (Math.max(12, Math.min(109, k)) - 12) / 97 * w, vy = (v) => h - 12 - (v / 127) * (h - 14);
+  g.fillStyle = '#0b0a16'; g.fillRect(0, 0, w, h);
+  zones.forEach((z, i) => {
+    const x0 = kx(z.lo), x1 = kx(z.hi + 1), y0 = vy(z.vel_hi), y1 = vy(z.vel_lo - 1);
+    g.fillStyle = `hsla(${(z.root * 29 + (z.vel_lo > 1 ? 40 : 0)) % 360}, 70%, 60%, .45)`; g.fillRect(x0 + 0.5, y0 + 0.5, Math.max(1, x1 - x0 - 1), Math.max(1, y1 - y0 - 1));
+    const rx = (kx(z.root) + kx(z.root + 1)) / 2; g.fillStyle = '#fff'; g.fillRect(rx - 0.5, y0 + 1, 1, y1 - y0 - 2);
+  });
+  g.fillStyle = '#6f6b95'; g.font = '9px ui-monospace, monospace'; g.textBaseline = 'alphabetic';
+  for (let c = 12; c <= 108; c += 12) { g.fillRect(kx(c), h - 11, 1, 3); g.fillText('C' + (c / 12 - 1), kx(c) + 2, h - 2); }
 }
 
 // --------------------------------------------------------------- automation
