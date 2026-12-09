@@ -113,6 +113,22 @@ try {
       check('Ctrl+click removes a note', p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes.length === notes.length - 1);
     }
   }
+  // piano-roll ruler: click places the playhead, drag loops the span
+  {
+    const rul = await rect('#roll-ruler');
+    const c0 = (await state()).project.tracks.find((t) => t.id === newTrack.id).clips[0];
+    await click(rul.x + 54 + 180, rul.y + 10); await sleep(500);
+    const tick = await evaluate('window.__daw.transport.tick');
+    check('clicking the piano-roll ruler moves the playhead', tick === c0.start + 1920, `tick ${tick}, expected ${c0.start + 1920}`);
+    await drag(rul.x + 54 + 90, rul.y + 10, rul.x + 54 + 270, rul.y + 10); await sleep(600);
+    const loop = await evaluate('window.__daw.transport.loop');
+    check('dragging on the ruler loops that span', !!loop && loop[0] === c0.start + 960 && loop[1] === c0.start + 2880, JSON.stringify(loop));
+    const srv = (await state()).transport;
+    check('the server transport has the loop', !!srv.loop_range && srv.loop_range[0] === c0.start + 960, JSON.stringify(srv.loop_range));
+    await shot('2b-roll-loop');
+    await click(rul.x + 54 + 180, rul.y + 10, 1); await click(rul.x + 54 + 180, rul.y + 10, 2); await sleep(500);
+    check('double-click on the ruler clears the loop', !(await evaluate('window.__daw.transport.loop')));
+  }
   await shot('2-piano-roll');
 
   // drag the clip later on the timeline, grabbing it wherever the current zoom puts it

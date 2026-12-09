@@ -472,6 +472,7 @@ function toggleClipMute() { const [, c] = findClip(S.sel.clip || ''); if (c) cmd
 
 function drawRoll(recenter) {
   const c = $('#roll'), wrap = $('#roll-wrap');
+  drawRollRuler();
   if (renderClipPanel()) return;
   const st = S.project && rollState();
   if (!st) {
@@ -512,6 +513,54 @@ function drawRoll(recenter) {
     const mid = notes.reduce((a, n) => a + n.pitch, 0) / notes.length; const i = rows.findIndex((r) => r.pitch <= mid);
     wrap.scrollTop = Math.max(0, i * rowH - wrap.clientHeight / 2); R.centered = clip.id;
   } else if (recenter && !notes.length && rows.length > 20 && R.centered !== clip.id) { wrap.scrollTop = rows.findIndex((r) => r.pitch === 64) * rowH - wrap.clientHeight / 2; R.centered = clip.id; }
+}
+// Ruler above the piano roll: click to place the playhead, drag to loop a span.
+const rr = { drag: null };
+function drawRollRuler() {
+  const cv = $('#roll-ruler'); const st = S.project && rollState();
+  cv.classList.toggle('hidden', !st); if (!st) return;
+  const wrap = $('#roll-wrap'); const w = wrap.clientWidth, H = 20; if (!w) return;
+  const g = sizeCanvas(cv, w, H); const m = meter(); const R = S.roll; const { clip, content } = st;
+  const x = (tick) => KEYS_W + tick / PPQ * R.ppb - wrap.scrollLeft;
+  g.fillStyle = '#181530'; g.fillRect(0, 0, w, H);
+  g.font = '10px ui-monospace, monospace'; g.textBaseline = 'middle';
+  // bars are numbered as on the timeline
+  const first = Math.ceil(clip.start / m.beat) * m.beat - clip.start;
+  for (let tk = first; tk <= content; tk += m.beat) {
+    const px = Math.round(x(tk)) + 0.5; if (px < KEYS_W - 1 || px > w) continue;
+    const abs = clip.start + tk, bar = abs % m.bar === 0;
+    g.strokeStyle = bar ? '#4a4580' : '#2c2852'; g.beginPath(); g.moveTo(px, bar ? 0 : H - 6); g.lineTo(px, H); g.stroke();
+    if (bar) { g.fillStyle = '#8f8bb5'; g.fillText(String(abs / m.bar + 1), px + 4, H / 2 - 1); }
+  }
+  const span = (a, b, fill) => { const xa = Math.max(KEYS_W, x(a)), xb = Math.min(w, x(b)); if (xb > xa) { g.fillStyle = fill; g.fillRect(xa, 0, xb - xa, H); } };
+  if (S.transport.loop) span(Math.max(0, S.transport.loop[0] - clip.start), Math.min(content, S.transport.loop[1] - clip.start), 'rgba(95,212,255,.30)');
+  if (rr.drag?.moved) span(Math.min(rr.drag.t0, rr.drag.t1), Math.max(rr.drag.t0, rr.drag.t1), 'rgba(255,95,162,.35)');
+  const tick = nowTick() - clip.start;
+  if (tick >= 0 && tick < clip.length) { const px = x(tick % content); if (px >= KEYS_W) { g.fillStyle = '#ff5fa2'; g.beginPath(); g.moveTo(px - 5, 0); g.lineTo(px + 5, 0); g.lineTo(px, 8); g.fill(); g.fillRect(px - 0.75, 0, 1.5, H); } }
+  g.fillStyle = '#181530'; g.fillRect(0, 0, KEYS_W - 1, H);
+}
+function initRollRuler() {
+  const cv = $('#roll-ruler'), wrap = $('#roll-wrap');
+  const tickAt = (e) => { const st = rollState(); if (!st) return null; const r = cv.getBoundingClientRect(); const px = e.clientX - r.left; return { st, px, tick: Math.max(0, Math.min(st.content, (px - KEYS_W + wrap.scrollLeft) / S.roll.ppb * PPQ)) }; };
+  const snap = (t, fine) => { const g = fine ? 5 : S.roll.grid; return Math.round(t / g) * g; };
+  cv.addEventListener('mousedown', (e) => { if (e.button !== 0) return; const h = tickAt(e); if (!h) return; e.preventDefault(); rr.drag = { t0: h.tick, t1: h.tick, x0: h.px, moved: false }; });
+  window.addEventListener('mousemove', (e) => { const d = rr.drag; if (!d) return; const h = tickAt(e); if (!h) return; d.t1 = h.tick; if (Math.abs(h.px - d.x0) > 4) d.moved = true; drawRollRuler(); });
+  window.addEventListener('mouseup', async (e) => {
+    const d = rr.drag; if (!d) return; rr.drag = null;
+    const st = rollState(); if (!st) return;
+    const fine = e.metaKey || e.altKey; const base = st.clip.start;
+    if (!d.moved) { await seek(base + Math.min(st.content, snap(d.t0, fine))); drawRoll(false); return; }
+    let a = snap(Math.min(d.t0, d.t1), fine), b = snap(Math.max(d.t0, d.t1), fine);
+    if (b - a < (fine ? 10 : S.roll.grid)) b = a + S.roll.grid;
+    try {
+      await api('/api/transport', { action: 'loop', from: (base + a) / PPQ, to: (base + b) / PPQ });
+      S.transport.loop = [base + a, base + b]; updateTransportUi();
+      const now = nowTick(); if (now < base + a || now >= base + b) await seek(base + a);
+    } catch (err) { toast(esc(err.message), 'err'); }
+    drawRoll(false); drawTimeline();
+  });
+  cv.addEventListener('dblclick', async () => { if (!S.transport.loop) return; try { await api('/api/transport', { action: 'loop' }); S.transport.loop = null; updateTransportUi(); drawRoll(false); drawTimeline(); } catch (err) { toast(esc(err.message), 'err'); } });
+  wrap.addEventListener('scroll', drawRollRuler);
 }
 function commitNotes() {
   const st = rollState(); if (!st) return;
@@ -974,7 +1023,7 @@ async function boot() {
   if (!S.token) { showLogin(''); return; }
   try { S.registry = await api('/api/devices'); await fetchProject(); } catch (e) { if (e.message !== 'not authorised') toast(esc(e.message), 'err', 0); return; }
   S.view.ppb = Math.max(6, Math.min(40, ($('#timeline-wrap').clientWidth - 30) / (songEnd() / PPQ)));
-  initTimeline(); initRoll(); connect(); updateTransportUi(); renderAll(); requestAnimationFrame(frame);
+  initTimeline(); initRoll(); initRollRuler(); connect(); updateTransportUi(); renderAll(); requestAnimationFrame(frame);
 
   $('#play').onclick = () => (S.transport.playing ? stop() : play());
   $('#stop').onclick = stop; $('#loop').onclick = () => toggleLoop().catch((e) => toast(esc(e.message), 'err'));
