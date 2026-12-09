@@ -113,6 +113,21 @@ try {
       check('Ctrl+click removes a note', p2.tracks.find((t) => t.id === newTrack.id).clips[0].notes.length === notes.length - 1);
     }
   }
+  // timeline ruler: click places the playhead, drag loops the span, double-click clears
+  {
+    const v = await evaluate(`({ ppb: window.__daw.view.ppb, scrollX: window.__daw.view.scrollX })`);
+    const X = (beats) => tl.x + beats * v.ppb - v.scrollX;
+    await click(X(8), tl.y + 10); await sleep(500);
+    check('clicking the timeline ruler moves the playhead', (await evaluate('window.__daw.transport.tick')) === 8 * 960);
+    await drag(X(10), tl.y + 10, X(14), tl.y + 10); await sleep(600);
+    const loop = await evaluate('window.__daw.transport.loop');
+    const srv = (await state()).transport;
+    check('dragging on the timeline ruler loops that span', !!loop && loop[0] === 10 * 960 && loop[1] === 14 * 960 && !!srv.loop_range && srv.loop_range[1] === 14 * 960, JSON.stringify([loop, srv.loop_range]));
+    check('a playhead outside the new loop jumps to its start', (await evaluate('window.__daw.transport.tick')) === 10 * 960);
+    await shot('2a-timeline-loop');
+    await click(X(12), tl.y + 10, 1); await click(X(12), tl.y + 10, 2); await sleep(500);
+    check('double-click on the timeline ruler clears the loop', !(await evaluate('window.__daw.transport.loop')) && !(await state()).transport.loop_range);
+  }
   // piano-roll ruler: click places the playhead, drag loops the span
   {
     const rul = await rect('#roll-ruler');

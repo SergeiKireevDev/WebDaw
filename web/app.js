@@ -268,6 +268,7 @@ function drawTimeline() {
   const endX = tx(S.project.length);
   g.fillStyle = 'rgba(8,7,16,.45)'; if (endX < w) g.fillRect(Math.max(0, endX), RULER, w, h);
   if (S.transport.loop) { const [a, b] = S.transport.loop; g.fillStyle = 'rgba(95,212,255,.18)'; g.fillRect(tx(a), 0, tx(b) - tx(a), RULER); g.fillStyle = 'rgba(95,212,255,.05)'; g.fillRect(tx(a), RULER, tx(b) - tx(a), h); }
+  if (tl.drag?.ruler && tl.drag.moved) { const a = tx(Math.min(tl.drag.t0, tl.drag.t1)), b = tx(Math.max(tl.drag.t0, tl.drag.t1)); g.fillStyle = 'rgba(255,95,162,.35)'; g.fillRect(a, 0, b - a, RULER); g.fillStyle = 'rgba(255,95,162,.07)'; g.fillRect(a, RULER, b - a, h); }
   // clips
   S.project.tracks.forEach((t, i) => {
     const y = RULER + i * ROW + 3, ch = ROW - 7;
@@ -346,11 +347,32 @@ function snapTick(tick, fine) {
   const grid = fine ? PPQ / 4 : (m.beat / PPQ * S.view.ppb >= 14 ? m.beat : m.bar);
   return Math.max(0, Math.round(tick / grid) * grid);
 }
+// Shared by the timeline ruler and the piano-roll ruler.
+async function setLoop(a, b) {
+  try {
+    await api('/api/transport', { action: 'loop', from: a / PPQ, to: b / PPQ });
+    S.transport.loop = [a, b]; updateTransportUi();
+    const now = nowTick(); if (now < a || now >= b) await seek(a);
+  } catch (err) { toast(esc(err.message), 'err'); }
+  drawTimeline(); drawRoll(false);
+}
+async function clearLoop() {
+  if (!S.transport.loop) return;
+  try { await api('/api/transport', { action: 'loop' }); S.transport.loop = null; updateTransportUi(); } catch (err) { toast(esc(err.message), 'err'); }
+  drawTimeline(); drawRoll(false);
+}
+async function rulerRelease(d, fine) {
+  if (!d.moved) { await seek(snapTick(d.t0, true)); drawTimeline(); return; }
+  const m = meter(); const grid = fine ? PPQ / 4 : (m.beat / PPQ * S.view.ppb >= 14 ? m.beat : m.bar);
+  let a = snapTick(Math.min(d.t0, d.t1), fine), b = snapTick(Math.max(d.t0, d.t1), fine);
+  if (b - a < grid) b = a + grid;
+  await setLoop(a, b);
+}
 function initTimeline() {
   const c = $('#timeline');
   c.addEventListener('mousedown', (e) => {
     const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
-    if (y < RULER) { tl.drag = { seek: true }; seek(snapTick(xt(x), true)); return; }
+    if (y < RULER) { e.preventDefault(); tl.drag = { ruler: true, t0: Math.max(0, xt(x)), t1: Math.max(0, xt(x)), x0: x, moved: false }; return; }
     const hit = clipAt(x, y);
     if (hit.t) selectTrack(hit.t.id);
     if (!hit.clip) { if (S.sel.clip) { S.sel.clip = null; drawTimeline(); drawRoll(true); } return; }
@@ -362,7 +384,7 @@ function initTimeline() {
     const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
     const d = tl.drag;
     if (!d) { if (e.target === c) { const hit = clipAt(x, y); c.style.cursor = y < RULER ? 'col-resize' : hit.clip ? (hit.edge ? 'ew-resize' : 'grab') : 'default'; } return; }
-    if (d.seek) { seek(snapTick(xt(x), true)); return; }
+    if (d.ruler) { d.t1 = Math.max(0, xt(x)); if (Math.abs(x - d.x0) > 4) d.moved = true; drawTimeline(); return; }
     const dt = (x - d.x0) / S.view.ppb * PPQ;
     if (Math.abs(x - d.x0) > 3 || Math.abs(y - d.y0) > 12) d.moved = true;
     if (d.mode === 'move') {
@@ -375,9 +397,10 @@ function initTimeline() {
     }
     drawTimeline();
   });
-  window.addEventListener('mouseup', () => {
+  window.addEventListener('mouseup', (e) => {
     const d = tl.drag; tl.drag = null;
-    if (!d || d.seek || !d.moved) return;
+    if (d?.ruler) { rulerRelease(d, e.metaKey || e.altKey); return; }
+    if (!d || !d.moved) return;
     const c2 = { cmd: 'set_clip', clip: d.clip };
     if (d.mode === 'move') { if (d.start !== d.orig.start) c2.start = d.start / PPQ; if (d.row !== d.row0) c2.track = S.project.tracks[d.row].id; }
     else if (d.length !== d.orig.length) c2.length = d.length / PPQ;
@@ -386,6 +409,7 @@ function initTimeline() {
   });
   c.addEventListener('dblclick', async (e) => {
     const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (y < RULER) { clearLoop(); return; }
     const hit = clipAt(x, y);
     if (hit.clip) { setTab('roll'); return; }
     if (!hit.t) return;
@@ -552,14 +576,9 @@ function initRollRuler() {
     if (!d.moved) { await seek(base + Math.min(st.content, snap(d.t0, fine))); drawRoll(false); return; }
     let a = snap(Math.min(d.t0, d.t1), fine), b = snap(Math.max(d.t0, d.t1), fine);
     if (b - a < (fine ? 10 : S.roll.grid)) b = a + S.roll.grid;
-    try {
-      await api('/api/transport', { action: 'loop', from: (base + a) / PPQ, to: (base + b) / PPQ });
-      S.transport.loop = [base + a, base + b]; updateTransportUi();
-      const now = nowTick(); if (now < base + a || now >= base + b) await seek(base + a);
-    } catch (err) { toast(esc(err.message), 'err'); }
-    drawRoll(false); drawTimeline();
+    await setLoop(base + a, base + b);
   });
-  cv.addEventListener('dblclick', async () => { if (!S.transport.loop) return; try { await api('/api/transport', { action: 'loop' }); S.transport.loop = null; updateTransportUi(); drawRoll(false); drawTimeline(); } catch (err) { toast(esc(err.message), 'err'); } });
+  cv.addEventListener('dblclick', clearLoop);
   wrap.addEventListener('scroll', drawRollRuler);
 }
 function commitNotes() {
