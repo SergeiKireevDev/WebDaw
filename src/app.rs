@@ -19,6 +19,10 @@ pub enum Ctl {
     Loop(Option<(i64, i64)>),
     Note { track: String, pitch: u8, vel: u8, on: bool },
     Panic,
+    /// Devices to watch for the UI: (device id, with spectra).
+    Probe(Vec<(String, bool)>),
+    /// Set a parameter on the running graph only (heard while a control is dragged).
+    Param { device: String, name: String, value: f64 },
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -41,6 +45,36 @@ pub struct App {
     pub transport: Mutex<Transport>,
     /// Clients currently receiving audio.
     pub listeners: AtomicUsize,
+    /// WebSocket session that last chose the watched devices (0 = none).
+    pub probe_owner: std::sync::atomic::AtomicU64,
+    /// Where comments are posted (see `server::post_comment`). None until one is configured.
+    pub webhook: Mutex<Option<String>>,
+    /// The latest comments sent from this project, kept so they can be listed and reacted to.
+    /// Saved in the project's `.comments.json` (see `save_comments`).
+    pub comments: Mutex<Vec<Value>>,
+    /// This server's own address as seen from this machine, for the links it hands out.
+    pub local_url: Mutex<String>,
+}
+
+/// A webhook address as given by a person: trimmed, and http(s) only. Empty means "none".
+pub fn check_webhook(url: &str) -> Result<Option<String>, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(r) if !r.is_empty() && !r.starts_with('/') && url.len() <= 2000 && !url.chars().any(|c| c.is_whitespace() || c.is_control()) => Ok(Some(url.to_string())),
+        _ => Err(format!("\"{}\" is not a webhook address: it must look like https://example.com/hook", url.chars().take(80).collect::<String>())),
+    }
+}
+
+const COMMENTS_FILE: &str = ".comments.json";
+
+/// The comments saved by an earlier run of the server; none if the file is missing or unreadable.
+fn load_comments(dir: &std::path::Path) -> Vec<Value> {
+    let saved = std::fs::read_to_string(dir.join(COMMENTS_FILE)).ok().and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok());
+    saved.unwrap_or_default().into_iter().filter(|c| c["id"].is_string() && c["text"].is_string()).collect()
 }
 
 impl App {
@@ -49,6 +83,7 @@ impl App {
         let (audio, _) = broadcast::channel(256);
         let (tx, rx) = mpsc::channel();
         let dir = store.dir.clone();
+        let comments = load_comments(&dir);
         let app = Arc::new(App {
             store: Mutex::new(store),
             dir,
@@ -59,6 +94,10 @@ impl App {
             ctl: Mutex::new(tx),
             transport: Mutex::new(Transport::default()),
             listeners: AtomicUsize::new(0),
+            probe_owner: std::sync::atomic::AtomicU64::new(0),
+            webhook: Mutex::new(None),
+            comments: Mutex::new(comments),
+            local_url: Mutex::new("http://127.0.0.1:7890".into()),
         });
         let a = app.clone();
         std::thread::Builder::new().name("playback".into()).spawn(move || playback(a, rx)).expect("spawn playback thread");
@@ -71,6 +110,49 @@ impl App {
 
     pub fn send(&self, c: Ctl) {
         let _ = self.ctl.lock().unwrap().send(c);
+    }
+
+    /// Change the webhook address and remember it in the project's `.webhook` file ("" clears it).
+    pub fn set_webhook(&self, url: &str) -> Result<Option<String>, String> {
+        let url = check_webhook(url)?;
+        let file = self.dir.join(".webhook");
+        let saved = match &url {
+            Some(u) => std::fs::write(&file, u).map(|_| {
+                // the address is often a secret in itself (Slack, Discord…)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+                }
+            }),
+            None => match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        saved.map_err(|e| format!("cannot save {}: {e}", file.display()))?;
+        *self.webhook.lock().unwrap() = url.clone();
+        Ok(url)
+    }
+
+    /// Write the comments to the project's `.comments.json`, so that they outlive the server.
+    /// The file holds each comment's reaction key, hence its mode. A failure is only reported:
+    /// the comment itself has been delivered by then.
+    pub fn save_comments(&self) {
+        // written under the lock, so that two saves cannot land in the wrong order
+        let list = self.comments.lock().unwrap();
+        let (file, tmp) = (self.dir.join(COMMENTS_FILE), self.dir.join(format!("{COMMENTS_FILE}.tmp")));
+        let written = std::fs::write(&tmp, serde_json::to_vec_pretty(&*list).unwrap_or_default()).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            std::fs::rename(&tmp, &file)
+        });
+        if let Err(e) = written {
+            eprintln!("cannot save {}: {e}", file.display());
+        }
     }
 
     pub fn emit(&self, v: Value) {
@@ -127,6 +209,7 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
     let mut was_playing = false;
     // keep rendering briefly after the last listener leaves or playback stops so tails finish
     let mut quiet_since = Instant::now();
+    let mut last_probe = Instant::now();
 
     loop {
         // control messages
@@ -146,6 +229,11 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
                     quiet_since = Instant::now();
                 }
                 Ok(Ctl::Panic) => engine.panic(),
+                Ok(Ctl::Probe(list)) => engine.set_probes(list),
+                Ok(Ctl::Param { device, name, value }) => {
+                    engine.live_param(&device, &name, value);
+                    quiet_since = Instant::now();
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
@@ -188,6 +276,7 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
             // with no listeners the transport still advances silently so agents can drive it
             if engine.playing && listeners == 0 {
                 engine.process(&mut buf);
+                publish_probes(&app, &mut engine, &mut last_probe);
                 std::thread::sleep(Duration::from_secs_f64(CHUNK as f64 / sr));
             } else {
                 std::thread::sleep(Duration::from_millis(15));
@@ -224,6 +313,19 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
         }
         let _ = app.audio.send(Arc::new(bytes));
         publish_state(&app, &engine, &mut peaks, &mut last_state, false);
+        publish_probes(&app, &mut engine, &mut last_probe);
+    }
+}
+
+/// Send what the watched devices measured, about 25 times a second.
+fn publish_probes(app: &Arc<App>, engine: &mut Engine, last: &mut Instant) {
+    if last.elapsed() < Duration::from_millis(40) {
+        return;
+    }
+    *last = Instant::now();
+    let frames = engine.probe_frames();
+    if !frames.is_empty() {
+        app.emit(json!({"type": "probe", "devices": frames}));
     }
 }
 

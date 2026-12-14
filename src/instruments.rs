@@ -38,6 +38,8 @@ pub trait Instrument: Send + Sync {
     fn set_zones(&mut self, _zones: Vec<SampleZone>) {}
     /// Project tempo, for devices that sync to it.
     fn set_tempo(&mut self, _bpm: f64) {}
+    /// Restore a saved plugin state (a patch). Called once, before any params are set.
+    fn set_state(&mut self, _state: &[u8]) {}
     /// Output delay in samples, reported for latency compensation.
     fn latency(&self) -> usize {
         0

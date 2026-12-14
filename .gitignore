@@ -1,4 +1,28 @@
+# Build output
 /target
-/projects/*/renders
+target/
+
+# User content (large media, per-project data)
+/assets/
+/projects/
+
+# Secrets / local runtime state
 .token
-/projects/*/samples/**/*.wav
+.webhook
+.comments.json
+.env
+.env.*
+
+# Python
+__pycache__/
+*.pyc
+
+# Node (scripts/*.mjs)
+node_modules/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store

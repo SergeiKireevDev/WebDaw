@@ -5,7 +5,7 @@ drum pattern and section layout were measured from separated stems; the sounds a
 own synths, so this is a re-arrangement by transcription, not a copy of the audio.
 
     daw serve --project projects/uhi --port 7891
-    python3 examples/uhi_cover.py [--url http://127.0.0.1:7891] [--project projects/uhi]
+    python3 examples/uhi_cover.py [--url http://127.0.0.1:7891] [--project projects/uhi] [--strings-only]
 """
 import json
 import subprocess
@@ -140,38 +140,89 @@ def drum_bars(kind, bar, last=False):
     return k, s, h
 
 
-# The string line. In the original it plays only in the two instrumental passages (after the
-# intro and in the outro), never under the vocal. Transcribed per 16th from the separated
-# stems: octave-doubled stabs with syncopated pushes on 16ths 10 and 13-14 into the next chord.
-# (bar within the section, 16th, pitch, length in 16ths, velocity)
-STRINGS_GROOVE = [  # groove bars 5-8, over Cm | D | Gm | Gm
-    (5, 0, "G5", 4, 112), (5, 0, "G4", 4, 116), (5, 5, "G5", 2.5, 70), (5, 5, "G4", 2.5, 74), (5, 9, "G5", 1, 56), (5, 9, "G4", 1, 62),
-    (5, 10, "C6", 1.7, 104), (5, 10, "C5", 1.7, 80), (5, 13.5, "C6", 2.5, 116), (5, 13.5, "C5", 2.5, 84),
-    (6, 1.5, "C6", 2.5, 108), (6, 1.5, "C5", 2.5, 84), (6, 5, "C5", 2.5, 60), (6, 6, "A5", 2, 70),
-    (6, 10, "A4", 2, 96), (6, 13.5, "A5", 2.5, 116), (6, 13.5, "A4", 2.5, 84),
-    (7, 0.5, "A5", 3, 104), (7, 0.5, "D5", 3, 96), (7, 5, "A5", 3, 110), (7, 5, "D5", 2.5, 70),
-    (7, 9, "A5", 3, 76), (7, 9, "Bb4", 2.5, 84), (7, 13, "Bb4", 2.5, 64),
-    (8, 1, "G4", 5, 74),
-]
-STRINGS_OUTRO = [  # outro bars 1-6, over Cm | F | Bb | Eb | Am7b5 | D
-    (1, 1, "G5", 4, 112), (1, 1, "G4", 4, 56), (1, 5.5, "G5", 3, 84), (1, 10, "G5", 2, 104), (1, 10, "C5", 2, 92),
-    (1, 13.5, "D6", 2.5, 118), (1, 13.5, "D5", 2.5, 48),
-    (2, 0.5, "D6", 2.5, 112), (2, 1.5, "C5", 2.5, 96), (2, 1.5, "G5", 2, 60), (2, 5, "D6", 3, 118), (2, 9, "D6", 1, 96),
-    (2, 10, "C6", 2, 90), (2, 10, "C5", 2, 100), (2, 13.5, "C6", 4.5, 118), (2, 13.5, "C5", 4.5, 84),
-    (3, 2, "A5", 2.5, 96), (3, 2, "A4", 2.5, 84), (3, 5, "A5", 4, 118), (3, 5, "A4", 2, 46), (3, 9, "A5", 3, 92), (3, 13, "A5", 4, 76),
-    (4, 1, "D5", 2.5, 84), (4, 1, "G4", 2.5, 76),
-    (5, 0, "Eb5", 3.5, 96), (5, 4, "Eb5", 3, 70), (5, 8, "Eb5", 3, 62),
-    (6, 0, "C5", 2.5, 56), (6, 0, "A4", 2.5, 54), (6, 5, "F#4", 1.5, 46), (6, 9, "F#4", 2, 62),
-]
-# The violin-section samples swell in over 0.1-0.5 s, far too slow for these stabs, so the line
-# uses copies with the bow-in trimmed off (samples/strings_fast); the top of the range is lifted
-# because the original's upper octave is at least as loud as the lower one.
-STRINGS_ZONES = [{**z, "path": z["path"].replace("samples/strings/", "samples/strings_fast/"), "gain_db": 5 if z["root"] >= 79 else 0}
-                 for z in ZONES["strings"]]
+# Four alternative string lines for the instrumental passages, one track each ("Strings A".."D");
+# only STRINGS_ON is unmuted, the others are there to be auditioned. Each line is written per bar
+# of the cycle as (16th, pitch or chord, length); "Cm>D" is the Cm bar when it leads into D7.
+_RUN = lambda long, run: [(0, long, run[0][0])] + run  # the long note lasts until the run starts
+_RIFF = lambda a, b, c, d: [(2, a, 2), (4, b, 2), (6, c, 2), (8, d, 4), (12, c, 2), (14, d, 2)]
+_STAB1 = lambda v: [(0, v, 1.2), (3, v, 1.2), (6, v, 4)]
+_STAB2 = lambda v: [(2, v, 1.2), (6, v, 3), (12, v, 1.2), (14, v, 1.6)]
+STRING_OPTIONS = {
+    # A: the guide-tone line of the cycle of fifths, falling one step every two bars
+    # (Eb Eb | D D | C C | Bb Bb), with an upper-neighbour turn in each second bar
+    "A Guide": {"double": True, "end": ["G5"], "bars": {
+        "Cm": [(0, "Eb6", 16)], "F": [(0, "Eb6", 8), (8, "F6", 4), (12, "Eb6", 4)],
+        "Bb": [(0, "D6", 16)], "Eb": [(0, "D6", 8), (8, "Eb6", 4), (12, "D6", 4)],
+        "Am": [(0, "C6", 16)], "D": [(0, "C6", 8), (8, "D6", 4), (12, "C6", 4)],
+        "Gm": [(0, "Bb5", 16)], "Gm2": [(0, "Bb5", 8), (8, "C6", 4), (12, "D6", 4)]}},
+    # B: short three-part chord stabs, voice-led so the top falls G F F Eb Eb D D; a two-bar
+    # rhythm (on the beat, then pushed) that answers itself
+    "B Stabs": {"double": False, "end": ["G4", "Bb4", "D5", "G5"], "bars": {
+        "Cm": _STAB1(["Bb4", "Eb5", "G5"]), "F": _STAB2(["A4", "Eb5", "F5"]),
+        "Bb": _STAB1(["A4", "D5", "F5"]), "Eb": _STAB2(["G4", "Bb4", "Eb5"]),
+        "Am": _STAB1(["G4", "C5", "Eb5"]), "D": _STAB2(["F#4", "C5", "D5"]),
+        "Gm": _STAB1(["G4", "Bb4", "D5"]), "Gm2": _STAB2(["G4", "Bb4", "D5"])}},
+    # C: an 8th-note riff (up the chord, then a turn) answered by a long note, and the whole
+    # two-bar figure repeated a step lower each time, down to the tonic
+    "C Riff": {"double": True, "end": ["G5"], "bars": {
+        "Cm": _RIFF("G5", "Bb5", "Eb6", "D6"), "F": [(0, "C6", 8), (8, "A5", 4), (12, "C6", 4)],
+        "Bb": _RIFF("F5", "A5", "D6", "C6"), "Eb": [(0, "Bb5", 8), (8, "G5", 4), (12, "Bb5", 4)],
+        "Am": _RIFF("Eb5", "G5", "C6", "Bb5"), "D": [(0, "A5", 8), (8, "F#5", 4), (12, "A5", 4)],
+        "Gm": _RIFF("D5", "G5", "Bb5", "A5"), "Gm2": [(0, "G5", 16)]}},
+    # D: long notes with a run up into the next bar, which then steps back down; also a falling
+    # two-bar sequence. The run's rhythm changes each time: four 16ths, then an 8th and two
+    # 16ths, then three 16ths starting a 16th later (and two 8ths in the short groove passage)
+    "D Runs": {"double": True, "end": ["G5"], "bars": {
+        "Cm": _RUN("G5", [(12, "A5", 1), (13, "Bb5", 1), (14, "C6", 1), (15, "D6", 1)]),
+        "Cm>D": _RUN("G5", [(12, "A5", 2), (14, "Bb5", 2)]),
+        "F": [(0, "Eb6", 8), (8, "D6", 4), (12, "C6", 4)],
+        "Bb": _RUN("F5", [(12, "A5", 2), (14, "Bb5", 1), (15, "C6", 1)]), "Eb": [(0, "D6", 8), (8, "C6", 4), (12, "Bb5", 4)],
+        "Am": _RUN("Eb5", [(13, "G5", 1), (14, "A5", 1), (15, "Bb5", 1)]), "D": [(0, "C6", 8), (8, "Bb5", 4), (12, "A5", 4)],
+        "Gm": [(0, "Bb5", 16)], "Gm2": [(0, "A5", 4), (4, "G5", 12)]}},
+}
+STRINGS_ON = "D Runs"
+strings_track = lambda opt: "strings-" + opt.lower().replace(" ", "-")
 
 
-def strings_phrase(phrase):
-    return [n16(p, bar, idx, ln, vel) for bar, idx, p, ln, vel in phrase]
+def strings_bar(opt, bar, chord, second_gm=False, nxt=None):
+    o = STRING_OPTIONS[opt]
+    key = "Gm2" if chord == "Gm" and second_gm else "Cm>D" if (chord, nxt) == ("Cm", "D") and "Cm>D" in o["bars"] else chord
+    out = []
+    for idx, p, ln in o["bars"][key]:
+        fast = ln <= 4  # short notes are played by the fast-attack sample layer
+        gap = 0.3 if ln > 2 else 0.1
+        for q in ([p] if isinstance(p, str) else p):
+            out.append(n16(q, bar, idx, ln - gap, 114 if fast else 92))
+            if o["double"]:
+                out.append(n16(name(midi(q) - 12), bar, idx, ln - gap, 110 if fast else 78))
+    return out
+
+
+def strings_end(opt, bar):
+    """The held tonic under the guitar's ending."""
+    o = STRING_OPTIONS[opt]
+    return [n16(p, bar, 0, 14, 88) for p in o["end"]] + ([n16(name(midi(p) - 12), bar, 0, 14, 76) for p in o["end"]] if o["double"] else [])
+
+
+# The violin samples swell in over 0.1-0.5 s: right for the long notes, too slow for short ones.
+# Velocities 110+ switch to copies with the bow-in trimmed off (samples/strings_fast).
+STRINGS_ZONES = ([{**z, "vel_lo": 1, "vel_hi": 109} for z in ZONES["strings"]] +
+                 [{**z, "path": z["path"].replace("samples/strings/", "samples/strings_fast/"), "vel_lo": 110, "vel_hi": 127} for z in ZONES["strings"]])
+
+
+def strings_setup(index=None):
+    """Commands that create the four string tracks, all but STRINGS_ON muted."""
+    out = []
+    for i, opt in enumerate(STRING_OPTIONS):
+        t = strings_track(opt)
+        out += [
+            {"cmd": "add_track", "name": f"Strings {opt}", "instrument": "sampler", "zones": STRINGS_ZONES, "volume_db": -20, "pan": -0.05, "color": "#ff6b6b",
+             "params": {"attack": 0.04, "release": 0.35}, **({} if index is None else {"index": index + i})},
+            {"cmd": "set_track", "track": t, "mute": opt != STRINGS_ON},
+            {"cmd": "add_device", "track": t, "kind": "eq", "params": {"hp_freq": 300}},
+            {"cmd": "set_send", "track": t, "target": "space", "gain_db": -7},
+        ]
+    return out
 
 
 def guitar_bar(bar, chord, style):
@@ -187,7 +238,20 @@ def keys_bar(bar, chord):
 
 
 # ------------------------------------------------------------------ session
-apply("session", [
+# --strings-only: leave the rest of the project (and its mix) alone and rebuild just the string tracks
+STRINGS_ONLY = "--strings-only" in args
+if STRINGS_ONLY:
+    import re
+    summary = call("get_project")
+    tracks = re.findall(r"^track (\S+)", summary, re.M)
+    old = [t for t in tracks if t.startswith("strings")]
+    if sorted(old) == sorted(strings_track(opt) for opt in STRING_OPTIONS):
+        # the tracks are already there: keep their mutes and faders, replace only the notes
+        apply("clear string lines", [{"cmd": "remove_clip", "clip": c} for c in re.findall(r"^\s+clip (strings\S+)", summary, re.M)])
+    else:
+        apply("string options", [{"cmd": "remove_track", "track": t} for t in old] + strings_setup(tracks.index(old[0]) if old else None))
+else:
+  apply("session", [
     {"cmd": "set_project", "name": "Universal High Income (instrumental)", "tempo": 124, "length": f"{TOTAL_BARS}b"},
     # drums are one-shot samples chosen by spectral match to the original's hits (samples/SOURCES.md)
     {"cmd": "add_track", "name": "Kick", "instrument": "sampler", "zones": ZONES["kick"], "volume_db": -6, "color": "#ff5fa2",
@@ -206,11 +270,10 @@ apply("session", [
      "params": {"one_shot": "on", "release": 0.08}},
     {"cmd": "add_track", "name": "Guitar Lick", "instrument": "sampler", "zones": ZONES["guitar"], "volume_db": -13, "pan": 0.15, "color": "#7dffb0",
      "params": {"release": 0.35, "decay": 3.0, "sustain": 0.6}},
-    {"cmd": "add_track", "name": "Strings", "instrument": "sampler", "zones": STRINGS_ZONES, "volume_db": -11.5, "pan": -0.05, "color": "#ff6b6b",
-     "params": {"attack": 0.008, "release": 0.3}},
     {"cmd": "add_track", "name": "Space", "kind": "bus", "volume_db": -8, "color": "#8888aa"},
-])
-apply("effects and routing", [
+  ])
+  apply("string tracks", strings_setup())
+  apply("effects and routing", [
     {"cmd": "add_device", "track": "space", "kind": "reverb", "preset": "plate", "params": {"mix": 1.0, "decay": 2.2, "size": 0.6, "low_cut": 350, "damping": 0.45}},
     {"cmd": "add_device", "track": "kick", "kind": "eq", "params": {"hp_freq": 25}},
     {"cmd": "add_device", "track": "snare", "kind": "eq", "params": {"hp_freq": 40}},
@@ -230,16 +293,14 @@ apply("effects and routing", [
     {"cmd": "add_device", "track": "guitar-lick", "kind": "delay", "params": {"sync": "1/4", "feedback": 0.25, "mix": 0.18, "high_cut": 3500}},
     {"cmd": "set_send", "track": "guitar-lick", "target": "space", "gain_db": -9},
     {"cmd": "add_device", "track": "guitar", "kind": "delay", "params": {"sync": "1/8.", "feedback": 0.2, "mix": 0.12, "high_cut": 4000}},
-    {"cmd": "add_device", "track": "strings", "kind": "eq", "params": {"hp_freq": 300}},
     {"cmd": "set_send", "track": "snare", "target": "space", "gain_db": -14},
     {"cmd": "set_send", "track": "keys", "target": "space", "gain_db": -12},
     {"cmd": "set_send", "track": "guitar", "target": "space", "gain_db": -12},
-    {"cmd": "set_send", "track": "strings", "target": "space", "gain_db": -7},
     {"cmd": "set_send", "track": "pad", "target": "space", "gain_db": -14},
     {"cmd": "add_device", "track": "master", "kind": "eq", "params": {"hp_freq": 24, "mid2_freq": 3200, "mid2_gain": 2.0, "mid2_q": 0.7, "high_freq": 6000, "high_gain": 3.0}},
     {"cmd": "add_device", "track": "master", "kind": "compressor", "preset": "glue"},
     {"cmd": "add_device", "track": "master", "kind": "limiter", "params": {"gain": 2.0, "ceiling": -1.0, "release": 120}},
-])
+  ])
 
 # -------------------------------------------------------------- arrangement
 cmds = []
@@ -253,7 +314,9 @@ def clip(track, sec_name, start_bar, bars, notes):
 for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
     nb = len(chords)
     following = SECTIONS[si + 1][2][0] if si + 1 < len(SECTIONS) else "Gm"
-    kick, snare, hats, bass, pad, keys, gtr, strs, lick = [], [], [], [], [], [], [], [], []
+    kick, snare, hats, bass, pad, keys, gtr, lick = [], [], [], [], [], [], [], []
+    strs = {opt: [] for opt in STRING_OPTIONS}
+    with_strings = False
     for i, ch in enumerate(chords):
         bar = i + 1
         nxt = chords[i + 1] if i + 1 < nb else following
@@ -277,8 +340,7 @@ for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
                 snare += [n16("snare", bar, j, 1, 60 + 3 * j) for j in (0, 4, 8, 10, 12, 13, 14, 15)]
                 hats += [n16("hat", bar, j, 1, 60) for j in (4, 6)]
                 bass.append(n16("B1", bar, 15, 1, 92))
-            if bar == 5:
-                strs += strings_phrase(STRINGS_GROOVE)
+            with_strings = bar >= 5
         elif flavour in ("verse1", "verse2"):
             drums, with_bass, with_keys = "full", True, True
             if flavour == "verse2" or bar > 8:
@@ -291,7 +353,8 @@ for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
                 gtr += guitar_bar(bar, ch, "sparse")
         elif flavour == "chorus":
             drums, with_bass, with_keys = "chorus", True, True
-            gtr += guitar_bar(bar, ch, "funk")  # no strings: the original leaves the chorus to the vocal
+            gtr += guitar_bar(bar, ch, "funk")
+            with_strings = True
         elif flavour == "turn":
             drums = "claps" if bar == 1 else "build"
             with_keys = True
@@ -314,13 +377,14 @@ for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
             if bar <= 6:
                 drums, with_bass, with_keys = "chorus", True, True
                 gtr += guitar_bar(bar, ch, "funk")
-                if bar == 1:
-                    strs += strings_phrase(STRINGS_OUTRO)
+                with_strings = True
             elif bar == 7:  # the band stops on the downbeat; the guitar taps out the ending alone
                 kick.append(n16("kick", bar, 0, 1, 118))
                 hats.append(n16("crash", bar, 0, 8, 96))
                 bass.append(n16("G1", bar, 0, 6, 108))
-                strs += [n16("G4", bar, 0, 6, 84), n16("D4", bar, 0, 6, 70)]
+                with_strings = False
+                for opt in STRING_OPTIONS:
+                    strs[opt] += strings_end(opt, bar)
                 lick += [n16(p, bar, j, 1.8, 96 - 2 * j) for j in range(2, 16, 2) for p in ("G3", "Bb3")]
                 pad_len = 30
             else:
@@ -337,6 +401,9 @@ for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
             bass += bass_bar(bar, ch, nxt, busy=flavour != "verse1" or bar > 8)
         if with_keys:
             keys += keys_bar(bar, ch)
+        if with_strings:
+            for opt in STRING_OPTIONS:
+                strs[opt] += strings_bar(opt, bar, ch, second_gm, nxt)
         if not (flavour == "outro" and bar == 8):
             vel = 84 if flavour in ("chorus", "outro") else 74
             pad += [n16(p, bar, 0, pad_len, vel) for p in CH[ch]["pad"]]
@@ -344,10 +411,13 @@ for si, (sec, start, chords, flavour) in enumerate(SECTIONS):
         for bar, fig in ((5, [(6, "G3"), (10, "C4"), (12, "Eb4"), (14, "G4")]), (6, [(0, "F#4"), (2, "D4"), (4, "A3"), (6, "D4"), (10, "F#4"), (12, "A4"), (14, "F#4")]),
                           (7, [(0, "G4"), (6, "D4"), (10, "Bb3"), (14, "G4")]), (8, [(0, "D4"), (6, "Bb3"), (8, "G3")])):
             lick += [n16(p, bar, j, 6, 92) for j, p in fig]
-    for track, notes in (("kick", kick), ("snare", snare), ("hats", hats), ("bass", bass), ("pad", pad), ("keys", keys), ("guitar", gtr), ("guitar-lick", lick), ("strings", strs)):
+    band = (("kick", kick), ("snare", snare), ("hats", hats), ("bass", bass), ("pad", pad), ("keys", keys), ("guitar", gtr), ("guitar-lick", lick))
+    for track, notes in (() if STRINGS_ONLY else band) + tuple((strings_track(opt), strs[opt]) for opt in STRING_OPTIONS):
         clip(track, sec, start, nb, notes)
 
-apply("arrangement", cmds)
+apply("string lines" if STRINGS_ONLY else "arrangement", cmds)
+if STRINGS_ONLY:
+    sys.exit(print(call("get_project").splitlines()[0]))
 
 # ---------------------------------------------------------------- dynamics
 bar_pos = lambda b: f"{b}.1.0"

@@ -166,7 +166,7 @@ fn build() -> Vec<DeviceSpec> {
         DeviceSpec {
             kind: "eq",
             instrument: false,
-            desc: "Four-band EQ (low shelf, two peaks, high shelf) with high-pass and low-pass filters.",
+            desc: "Four-band EQ (low shelf, two peaks, high shelf) with high-pass and low-pass filters of adjustable steepness (12 to 48 dB/octave).",
             params: vec![
                 p("hp_freq", 0.0, 2000.0, 0.0, "Hz", "High-pass cutoff; 0 disables"),
                 p("low_freq", 20.0, 1000.0, 100.0, "Hz", "Low shelf frequency"),
@@ -180,6 +180,8 @@ fn build() -> Vec<DeviceSpec> {
                 p("high_freq", 1000.0, 20000.0, 8000.0, "Hz", "High shelf frequency"),
                 p("high_gain", -24.0, 24.0, 0.0, "dB", "High shelf gain"),
                 p("lp_freq", 200.0, 22000.0, 22000.0, "Hz", "Low-pass cutoff; 22000 disables"),
+                e("hp_slope", &["12", "24", "36", "48"], 0, "High-pass steepness in dB/octave"),
+                e("lp_slope", &["12", "24", "36", "48"], 0, "Low-pass steepness in dB/octave"),
             ],
             presets: vec![],
         },

@@ -307,6 +307,17 @@ fn audio_clips_stretch_split_and_mute() {
     let s = render(&split, &dir, &o);
     let diff = r.frames.iter().zip(&s.frames).fold(0.0f64, |m, (a, b)| m.max((a[0] - b[0]).abs()));
     assert!(diff < 1e-9, "split changed the audio by {diff}");
+    // trimming the start to the same point gives the right half of the split
+    let mut trimmed = p.clone();
+    apply_command(&mut trimmed, &json!({"cmd":"trim_clip","clip":"vox/tone","start":"1.3.0"})).unwrap();
+    let (tc, rc) = (trimmed.track("vox").unwrap().clips[0].clone(), split.track("vox").unwrap().clips[1].clone());
+    assert_eq!((tc.start, tc.length, tc.audio.as_ref().unwrap().offset), (rc.start, rc.length, rc.audio.as_ref().unwrap().offset));
+    // and the clip cannot be pulled back past the start of its file
+    apply_command(&mut trimmed, &json!({"cmd":"trim_clip","clip":"vox/tone","start":"1.1.0"})).unwrap();
+    apply_command(&mut trimmed, &json!({"cmd":"set_clip","clip":"vox/tone","start":"2.1.0"})).unwrap();
+    let back = apply_command(&mut trimmed, &json!({"cmd":"trim_clip","clip":"vox/tone","start":"1.1.0"})).unwrap();
+    let tc = trimmed.track("vox").unwrap().clips[0].clone();
+    assert_eq!((tc.start, tc.audio.as_ref().unwrap().offset, back["start"].as_str()), (3840, 0.0, Some("2.1.0")));
     // muting the right half silences exactly that half
     apply_command(&mut split, &json!({"cmd":"set_clip","clip":res["right"],"muted":true})).unwrap();
     let m = render(&split, &dir, &o);
@@ -331,6 +342,52 @@ fn audio_clips_stretch_split_and_mute() {
 
 fn peak_of(frames: &[[f64; 2]]) -> f64 {
     frames.iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()))
+}
+
+#[test]
+fn paste_clip_restores_a_removed_clip() {
+    let mut p = project(json!([
+        {"cmd":"add_track","name":"Bass","preset":"saw_bass"},
+        {"cmd":"add_track","name":"Vox","kind":"audio"},
+        {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"2b","loop":"1b","pattern":{"step":"1/8","A1":"x.x.x.x."}},
+    ]));
+    let src = p.track("bass").unwrap().clips[0].clone();
+    let data = serde_json::to_value(&src).unwrap();
+    apply_command(&mut p, &json!({"cmd":"remove_clip","clip":src.id})).unwrap();
+    let res = apply_command(&mut p, &json!({"cmd":"paste_clip","track":"bass","start":"3.1.0","data":data})).unwrap();
+    let got = p.track("bass").unwrap().clips[0].clone();
+    assert_eq!(res["clip"], got.id);
+    assert_eq!(got.start, 2 * 3840);
+    assert_eq!((got.length, got.loop_length, &got.notes), (src.length, src.loop_length, &src.notes));
+    // pasting twice gives a second clip with its own id; a note clip does not go on an audio track
+    apply_command(&mut p, &json!({"cmd":"paste_clip","track":"bass","start":"5.1.0","data":data})).unwrap();
+    let ids: Vec<_> = p.track("bass").unwrap().clips.iter().map(|c| c.id.clone()).collect();
+    assert!(ids.len() == 2 && ids[0] != ids[1], "{ids:?}");
+    assert!(apply_command(&mut p, &json!({"cmd":"paste_clip","track":"vox","start":"1.1.0","data":data})).is_err());
+    assert!(apply_command(&mut p, &json!({"cmd":"paste_clip","track":"bass","start":"1.1.0","data":{"name":"x","length":0}})).is_err());
+}
+
+#[test]
+fn trim_clip_moves_the_left_edge_only() {
+    let song = project(json!([
+        {"cmd":"set_project","tempo":120},
+        {"cmd":"add_track","name":"Bass","preset":"saw_bass"},
+        {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"2b","loop":"1b","pattern":{"step":"1/8","A1":"x.x.x.x."}},
+    ]));
+    let o = opts(&song, 2, 1);
+    let mut cut = song.clone();
+    apply_command(&mut cut, &json!({"cmd":"trim_clip","clip":"bass/clip","start":"2.1.0"})).unwrap();
+    let c = cut.track("bass").unwrap().clips[0].clone();
+    assert_eq!((c.start, c.length, c.loop_length, c.notes.len()), (3840, 3840, None, 4));
+    // what was cut is silent (bar 2 starts at 2 s), what is left still plays
+    let b = render(&cut, Path::new("."), &o);
+    assert!(peak_of(&b.frames[..96000 - 4800]) < 1e-9, "the trimmed part still sounds");
+    assert!(rms(&b.frames[96000..192000]) > 0.01);
+    // pulling the edge back out moves the notes with the timeline, not with the edge
+    apply_command(&mut cut, &json!({"cmd":"trim_clip","clip":"bass/clip","start":"1.1.0"})).unwrap();
+    let c = cut.track("bass").unwrap().clips[0].clone();
+    assert_eq!((c.start, c.length, c.notes[0].start), (0, 7680, 3840));
+    assert!(apply_command(&mut cut, &json!({"cmd":"trim_clip","clip":"bass/clip","start":"3.1.0"})).is_err());
 }
 
 #[test]

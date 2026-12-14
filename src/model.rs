@@ -79,6 +79,13 @@ pub struct Device {
     /// Multi-sample map for the sampler. When non-empty it replaces `sample`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<Zone>,
+    /// Saved plugin state restored before the params are applied, as a file relative to the
+    /// project folder (CLAP plugins; written when a patch is loaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Name of the patch `state` came from, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
 }
 
 /// One sample in a sampler's key/velocity map. Zones that overlap are played in rotation

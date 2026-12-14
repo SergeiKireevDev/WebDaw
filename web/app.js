@@ -1,6 +1,9 @@
 // Web DAW client. The server owns the project; this file draws it and turns gestures into
 // the same commands agents use (POST /api/commands).
 
+import * as rack from './devices.js?v=5';
+import * as mixer from './mixer.js?v=4';
+
 const $ = (s) => document.querySelector(s);
 const PPQ = 960;
 const ROW = 56, RULER = 24;
@@ -12,8 +15,8 @@ const S = {
   sel: { track: null, clip: null },
   transport: { playing: false, tick: 0, at: 0, loop: null },
   view: { ppb: 22, scrollX: 0 },
-  roll: { ppb: 90, rowH: 15, grid: 240, lastLen: 240, notes: null, drag: null },
-  meters: {}, ws: null, audio: null, sliderBusy: false, tab: 'roll', lastDevKey: '', lastHeadKey: '', lastClipKey: '',
+  roll: { ppb: 90, rowH: 15, grid: 240, lastLen: 240, notes: null, drag: null, sel: new Set(), selClip: null },
+  meters: {}, ws: null, audio: null, sliderBusy: false, tab: 'mixer', lastHeadKey: '', lastClipKey: '',
   peaks: {},
 };
 
@@ -80,6 +83,7 @@ async function fetchProject() {
 
 function renderAll() {
   if (!S.project) return;
+  closeMenu(); // its actions were built from the project as it was
   $('#project-name').textContent = `${S.project.name} · rev ${S.project.revision}`;
   if (document.activeElement !== $('#tempo')) $('#tempo').value = S.project.tempo;
   if (document.activeElement !== $('#bars')) $('#bars').value = Math.round(S.project.length / meter().bar);
@@ -87,6 +91,7 @@ function renderAll() {
   document.title = S.project.name + ' — Web DAW';
   renderHeaders(); drawTimeline(); drawRoll(true);
   if (S.tab === 'devices') renderDevices();
+  if (S.tab === 'mixer') mixer.render();
   if (S.tab === 'history') renderHistory();
   if (S.tab === 'auto') renderAuto();
 }
@@ -97,7 +102,7 @@ function connect() {
   const ws = new WebSocket(`${proto}://${location.host}/api/ws?token=${encodeURIComponent(S.token)}`);
   ws.binaryType = 'arraybuffer';
   S.ws = ws;
-  ws.onopen = () => { $('#conn').classList.add('ok'); $('#conn').title = 'Connected'; if (S.audio) ws.send(JSON.stringify({ type: 'audio', on: true })); fetchProject(); };
+  ws.onopen = () => { $('#conn').classList.add('ok'); $('#conn').title = 'Connected'; if (S.audio) ws.send(JSON.stringify({ type: 'audio', on: true })); rack.reconnect(); fetchProject().then(fetchComments); };
   ws.onclose = () => { $('#conn').classList.remove('ok'); $('#conn').title = 'Disconnected; retrying'; setTimeout(connect, 1500); };
   ws.onmessage = (e) => {
     if (e.data instanceof ArrayBuffer) { if (S.audio) S.audio.node.port.postMessage(new Float32Array(e.data), [e.data]); return; }
@@ -106,12 +111,21 @@ function connect() {
       const was = S.transport.playing;
       S.transport = { playing: ev.playing, tick: ev.tick, at: performance.now(), loop: ev.loop };
       for (const [id, v] of Object.entries(ev.meters || {})) { const m = S.meters[id] || (S.meters[id] = [0, 0]); m[0] = Math.max(m[0], v[0]); m[1] = Math.max(m[1], v[1]); }
-      if (was !== ev.playing) updateTransportUi();
+      if (was !== ev.playing) { updateTransportUi(); S.view.free = false; }
       if (was && !ev.playing && rec.on && rec.frames) stopRecord();
+    } else if (ev.type === 'probe') {
+      if (S.tab === 'devices') rack.probe(ev);
     } else if (ev.type === 'project' || ev.type === 'resync') {
       const h = ev.history;
       if (h && h.actor !== 'human') toast(`<b>${esc(h.actor)}</b> ${esc(h.label)}`, 'agent');
       fetchProject();
+    } else if (ev.type === 'comment') {
+      gotComment(ev.comment);
+    } else if (ev.type === 'reaction') {
+      // whoever received a comment has reacted to it
+      const c = ev.comment, r = c.reaction, said = c.text.length > 80 ? c.text.slice(0, 80) + '…' : c.text;
+      gotComment(c);
+      toast(r.reaction === 'eyes' ? `👀 <b>${esc(r.by)}</b> is looking at the comment “${esc(said)}”` : `✓ <b>${esc(r.by)}</b> cleared the comment “${esc(said)}”`, 'agent', 7000);
     } else if (ev.type === 'render') {
       const url = `${ev.url}?token=${encodeURIComponent(S.token)}&t=${Date.now()}`;
       toast(`Rendered <a href="${url}" download="${esc(ev.file)}">${esc(ev.file)}</a>${ev.actor !== 'human' ? ' by <b>' + esc(ev.actor) + '</b>' : ''}<audio controls src="${url}"></audio>`, '', 60000);
@@ -173,6 +187,262 @@ async function toggleLoop() {
   await api('/api/transport', { action: 'loop', from: from / PPQ, to: to / PPQ });
 }
 
+// ------------------------------------------------------------- context menu
+// Right-click on a control opens its menu. A control offers one by carrying a `ctx(event)`
+// function that returns { title, value, items } (or null to leave it to an enclosing element).
+// An item is { label, hint, title, disabled, run }, or null for a divider.
+const menu = { el: null, swallow: false };
+function closeMenu() { if (menu.el) { menu.el.remove(); menu.el = null; } }
+function openMenu(x, y, m) {
+  closeMenu();
+  // every menu ends with a way to comment on what it was opened on
+  const target = m.target || { kind: 'control', label: [m.title, m.value].filter(Boolean).join(' · ') };
+  m = { ...m, items: [...m.items, ...(m.items.length ? [null] : []), { label: 'Comment…', title: 'Write a comment about this; it is sent to the webhook', run: () => openComment(target) }] };
+  const d = document.createElement('div'); d.id = 'ctx'; d.setAttribute('role', 'menu'); d.setAttribute('aria-label', m.title);
+  d.innerHTML = `<div class="ctx-t"><span>${esc(m.title)}</span><small>${esc(m.value || '')}</small></div>`
+    + m.items.map((it, i) => (it ? `<button role="menuitem" data-i="${i}"${it.disabled ? ' disabled' : ''} title="${esc(it.title || '')}"><span>${esc(it.label)}</span><small>${esc(it.hint || '')}</small></button>` : '<hr>')).join('');
+  const live = () => [...d.querySelectorAll('button:not(:disabled)')];
+  d.onclick = (e) => { const b = e.target.closest('button[data-i]'); if (!b || b.disabled) return; closeMenu(); m.items[+b.dataset.i].run(); };
+  d.onpointermove = (e) => { const b = e.target.closest('button[data-i]'); if (b && !b.disabled && document.activeElement !== b) b.focus(); };
+  // The keyboard belongs to the menu while it is open, wherever the focus is: the press that
+  // opened it may have moved the focus to the control underneath.
+  d.key = (e) => {
+    e.stopPropagation();
+    const list = live(), i = list.indexOf(document.activeElement);
+    if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); closeMenu(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); list[(i + 1) % list.length]?.focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); list[(i < 0 ? 0 : i - 1 + list.length) % list.length]?.focus(); }
+    else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (list[i] || list[0])?.click(); }
+    else if (!['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) e.preventDefault();
+  };
+  document.body.appendChild(d);
+  d.style.left = Math.max(4, Math.min(x + 2, innerWidth - d.offsetWidth - 6)) + 'px';
+  d.style.top = Math.max(4, Math.min(y + 2, innerHeight - d.offsetHeight - 6)) + 'px';
+  menu.el = d; live()[0]?.focus();
+}
+function menuFor(e) {
+  const el = e.target; if (!el?.tagName) return null;
+  // fields you type in keep the browser's own menu (paste, spelling…)
+  if (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['range', 'checkbox', 'button'].includes(el.type))) return null;
+  for (let n = el; n && n !== document; n = n.parentNode) if (typeof n.ctx === 'function') { const m = n.ctx(e); if (m) return m; }
+  return null;
+}
+function initMenu() {
+  // Opened on the press itself as well as on `contextmenu`: that event is unreliable in embedded
+  // views and on trackpads (see the piano roll). Whichever comes second is swallowed.
+  window.addEventListener('pointerdown', (e) => {
+    menu.swallow = false;
+    if (menu.el?.contains(e.target)) return;
+    closeMenu();
+    if (e.button !== 2) return;
+    const m = menuFor(e); if (m) { openMenu(e.clientX, e.clientY, m); menu.swallow = true; }
+  }, true);
+  window.addEventListener('contextmenu', (e) => {
+    if (menu.swallow || menu.el?.contains(e.target)) { menu.swallow = false; e.preventDefault(); return; }
+    const m = menuFor(e); if (!m) return;
+    e.preventDefault();
+    // from the keyboard (Menu key, Shift+F10) there is no pointer position: open beside the control
+    const r = e.target.getBoundingClientRect(); const keyed = e.button !== 2 && !e.ctrlKey;
+    openMenu(keyed ? r.left + r.width / 2 : e.clientX, keyed ? r.bottom : e.clientY, m);
+  }, true);
+  window.addEventListener('keydown', (e) => { if (menu.el) menu.el.key(e); }, true);
+  window.addEventListener('blur', closeMenu); window.addEventListener('resize', closeMenu);
+  window.addEventListener('wheel', (e) => { if (menu.el && !menu.el.contains(e.target)) closeMenu(); }, { capture: true, passive: true });
+}
+/** Ask for a number with a prompt; null when cancelled or not a number. */
+function askValue(label, cur, min, max, unit) {
+  const raw = prompt(`${label} (${min} to ${max}${unit ? ' ' + unit : ''})`, String(cur)); if (raw === null) return null;
+  const v = parseFloat(raw.replace(',', '.')); return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : null;
+}
+/** Menu entries every automatable control shares: open its lane, and delete the lane if there is one. */
+function autoItems(trackId, target, label = '') {
+  const has = !!track(trackId)?.automation.some((l) => l.target === target);
+  const items = [{ label: 'Open automation' + label, hint: has ? '●' : '', title: has ? 'This control has an automation lane' : 'Show this control in the Automation tab, ready to draw', run: () => openAutomation(trackId, target) }];
+  if (has) items.push({ label: 'Delete automation' + label, run: () => cmd({ cmd: 'clear_automation', track: trackId, target }) });
+  return items;
+}
+const noAuto = (why) => ({ label: 'Open automation', disabled: true, hint: 'n/a', title: why });
+
+// ----------------------------------------------------------------- comments
+// A comment is about a target: what a menu was opened on (its `target`), or the current
+// selection. The server posts it to the configured webhook and keeps it beside the project,
+// with its target and context, which is what the Comments section lists and links back to.
+// Positions are in quarter-note beats from the start of the song, as in commands, with the
+// bar.beat reading beside them.
+const beats = (tick) => Math.round(tick / PPQ * 1000) / 1000;
+const spanOf = (a, b) => ({ from: beats(a), to: beats(b), from_pos: posText(a), to_pos: posText(b) });
+const T = {
+  project: () => ({ kind: 'project', label: `Project “${S.project.name}”` }),
+  track: (t) => ({ kind: 'track', label: `Track “${t.name}”`, track: t.id, name: t.name, type: t.kind === 'instrument' ? (t.instrument?.kind || 'instrument') : t.kind }),
+  clip: (t, c) => ({ kind: 'clip', label: `Clip “${c.name}” on ${t.name}, ${posText(c.start)}–${posText(c.start + c.length)}`, clip: c.id, name: c.name, track: t.id, ...spanOf(c.start, c.start + c.length) }),
+  range: (a, b) => ({ kind: 'range', label: `Bars ${posText(a)}–${posText(b)}`, ...spanOf(a, b) }),
+  at: (tick, t) => ({ kind: 'position', label: `${t ? t.name + ' at ' : 'Position '}${posText(tick)}`, ...(t ? { track: t.id } : {}), at: beats(tick), pos: posText(tick) }),
+  // note times are inside the clip; from/to place the group in the song
+  notes: (st, notes) => {
+    const a = st.clip.start + Math.min(...notes.map((n) => n.start)), b = st.clip.start + Math.max(...notes.map((n) => n.start + n.length));
+    return { kind: 'notes', label: `${notes.length} note${notes.length > 1 ? 's' : ''} in “${st.clip.name}” on ${st.t.name}, ${posText(a)}–${posText(b)}`, clip: st.clip.id, track: st.t.id, ...spanOf(a, b), count: notes.length,
+      notes: [...notes].sort((p, q) => p.start - q.start || p.pitch - q.pitch).slice(0, 256).map((n) => ({ pitch: n.pitch, name: pitchName(n.pitch), start: beats(n.start), length: beats(n.length), velocity: n.velocity })) };
+  },
+};
+/** What a comment made without a menu is about: selected notes, else the selected clip, the loop, the selected track. */
+function selectionTarget() {
+  const st = S.tab === 'roll' ? rollState() : null, picked = st ? st.notes.filter((n) => S.roll.sel.has(nkey(n))) : [];
+  if (picked.length) return T.notes(st, picked);
+  const [t, c] = S.sel.clip ? findClip(S.sel.clip) : [null, null];
+  if (c) return T.clip(t, c);
+  if (S.transport.loop) return T.range(...S.transport.loop);
+  const tr = S.sel.track && track(S.sel.track);
+  return tr ? T.track(tr) : T.project();
+}
+const hookHost = (u) => { try { return new URL(u).host; } catch { return u; } };
+function closeComment() { $('#comment')?.remove(); }
+async function openComment(target) {
+  closeComment();
+  // what was selected when the comment was started, whatever the target is
+  // (ids only: the receiver can read the project itself; the loop and playhead are not in it)
+  const loop = S.transport.loop, now = nowTick();
+  const context = { playhead: beats(now), tab: S.tab, selection: { track: S.sel.track, clip: S.sel.clip, loop: loop ? [beats(loop[0]), beats(loop[1])] : null } };
+  const ov = document.createElement('div'); ov.id = 'comment'; ov.className = 'overlay';
+  ov.innerHTML = `<div class="panel padded" role="dialog" aria-label="Comment">
+    <h2>Comment</h2>
+    <p class="dim" id="comment-on">${esc(target.label)}</p>
+    <textarea id="comment-text" rows="4" maxlength="4000" placeholder="What do you want to say about this?"></textarea>
+    <div id="comment-hook" class="dim"></div>
+    <p class="err" id="comment-err"></p>
+    <div class="row"><span class="dim">Ctrl+Enter sends · Esc cancels</span><span class="grow"></span><button class="btn" id="comment-cancel">Cancel</button><button class="btn primary" id="comment-send">Send</button></div>
+  </div>`;
+  document.body.appendChild(ov);
+  const ta = ov.querySelector('#comment-text'), err = ov.querySelector('#comment-err'), go = ov.querySelector('#comment-send'), hookBox = ov.querySelector('#comment-hook');
+  let hook = null;
+  // the address may carry a secret, so only its host is shown until it is being edited
+  const showHook = (edit) => {
+    if (hook && !edit) { hookBox.innerHTML = `Goes to the webhook at <b>${esc(hookHost(hook))}</b> <button class="btn small" id="comment-change">Change…</button>`; hookBox.querySelector('#comment-change').onclick = () => showHook(true); return; }
+    hookBox.innerHTML = `<label>${hook ? 'Webhook address' : 'No webhook is set yet. Address to send comments to:'}<input id="comment-url" type="url" placeholder="https://example.com/hook" autocomplete="off" spellcheck="false"></label>`;
+    const inp = hookBox.querySelector('input'); inp.value = hook || ''; if (edit) inp.focus();
+  };
+  const send = async () => {
+    const text = ta.value.trim(); if (!text) { ta.focus(); return; }
+    go.disabled = true; err.textContent = '';
+    try {
+      const inp = ov.querySelector('#comment-url');
+      if (inp) {
+        const u = inp.value.trim(); if (!u) { inp.focus(); throw new Error('Enter the webhook address the comment should be sent to.'); }
+        if (u !== hook) { hook = (await api('/api/webhook', { url: u })).url; showHook(false); }
+      }
+      await api('/api/comment', { text, target, context, source: location.origin });
+      closeComment(); toast(`Comment sent to <b>${esc(hookHost(hook))}</b>.`, '', 3000);
+      fetchComments();
+    } catch (e) { err.textContent = e.message; go.disabled = false; }  // the text stays, to send again
+  };
+  go.onclick = send; ov.querySelector('#comment-cancel').onclick = closeComment;
+  ov.onmousedown = (e) => { if (e.target === ov && !ta.value.trim()) closeComment(); };
+  ov.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Escape') closeComment(); else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } };
+  ta.focus();
+  try { hook = (await api('/api/webhook')).url; } catch (e) { err.textContent = e.message; }
+  showHook(false);
+}
+async function setWebhook() {
+  try {
+    const cur = (await api('/api/webhook')).url || '';
+    const u = prompt('Webhook address comments are sent to (leave empty to turn comments off)', cur); if (u === null || u.trim() === cur) return;
+    const set = (await api('/api/webhook', { url: u.trim() })).url;
+    toast(set ? `Comments now go to <b>${esc(hookHost(set))}</b>.` : 'Comment webhook removed.');
+  } catch (e) { toast(esc(e.message), 'err', 7000); }
+}
+
+// The Comments section, on the right: what was sent, newest first, with the receiver's
+// reaction. Each comment links back to what it was about (showComment). The section folds down
+// to a strip, and stays as it was left.
+const cm = { list: [], open: localStorage.getItem('daw-comments') === 'open' };
+function setComments(open) {
+  cm.open = open; localStorage.setItem('daw-comments', open ? 'open' : 'closed');
+  $('#side').classList.toggle('collapsed', !open); $('#side-toggle').setAttribute('aria-expanded', open); $('#side-arrow').textContent = open ? '›' : '‹';
+  if (open) { renderComments(); fetchComments(); }
+}
+function initComments() {
+  $('#side-toggle').onclick = () => setComments(!cm.open);
+  $('#side-new').onclick = () => openComment(selectionTarget());
+  $('#side-list').onclick = (e) => { const b = e.target.closest('[data-show]'), c = b && cm.list.find((x) => x.id === b.dataset.show); if (c) showComment(c); };
+  setComments(cm.open);
+}
+async function fetchComments() {
+  try { cm.list = (await api('/api/comments')).comments; } catch { return; }
+  commentsChanged();
+}
+/** A comment was sent or reacted to, here or by another client. */
+function gotComment(c) {
+  const i = cm.list.findIndex((x) => x.id === c.id);
+  if (i < 0) cm.list.push(c); else cm.list[i] = c;
+  commentsChanged();
+}
+function commentsChanged() {
+  const open = cm.list.filter((c) => c.reaction?.reaction !== 'cleared').length;
+  $('#side-title').textContent = open ? `Comments (${open})` : 'Comments';
+  if (cm.open) renderComments();
+}
+function renderComments() {
+  const today = new Date().toDateString();
+  const when = (s) => { const d = new Date(s * 1000), t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); return d.toDateString() === today ? t : `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${t}`; };
+  const state = (r) => (!r ? '<span class="badge" title="Delivered to the webhook; nobody has reacted yet">sent</span>'
+    : r.reaction === 'eyes' ? `<span class="badge agent" title="${esc(r.by)} has been looking at it since ${when(r.time)}">👀 ${esc(r.by)}</span>`
+      : `<span class="badge done" title="Cleared by ${esc(r.by)}, ${when(r.time)}">✓ ${esc(r.by)}</span>`);
+  const rows = [...cm.list].reverse().map((c) => `<div class="cmt${c.reaction?.reaction === 'cleared' ? ' cleared' : ''}">
+    <div class="cmt-top">${state(c.reaction)}<span class="badge ${c.author === 'human' ? 'human' : 'agent'}" title="Written by ${esc(c.author)}">${esc(c.author)}</span><span class="dim"${c.revision ? ` title="Made on revision ${c.revision} of the song"` : ''}>${when(c.time)}</span></div>
+    <div class="cmt-text">${esc(c.text)}</div>
+    <button class="link" data-show="${esc(c.id)}" title="Go back to what this comment was about: the track and clip that were selected, the loop, the playhead and the tab">↪ ${esc(c.target?.label || 'Show where it was made')}</button></div>`).join('');
+  $('#side-list').innerHTML = rows || '<span class="dim">No comments on this song yet. Right-click anything and choose “Comment…” to write one.</span>';
+}
+/** Put the interface back where a comment was made: the track and clip selected then, the loop,
+ *  the playhead and the tab, with what the comment is about picked out. Whatever has been
+ *  deleted since is named in a toast; the rest is still restored. */
+async function showComment(c) {
+  const tg = c.target || {}, cx = c.context || {}, sel = cx.selection || {}, gone = [];
+  const t = track(tg.track || '') || track(sel.track || '');
+  if (tg.track && !track(tg.track)) gone.push('its track');
+  const clip = tg.clip ? findClip(tg.clip)[1] : findClip(sel.clip || '')[1];
+  if (tg.clip && !clip) gone.push('its clip');
+  if (t) { S.sel.track = t.id; S.lastHeadKey = ''; }
+  if ((clip?.id || null) !== S.sel.clip && (clip || tg.clip || cx.selection)) { S.sel.clip = clip?.id || null; S.roll.notes = null; }
+  // the loop as it was (a comment on a span of bars is about that span); none then leaves today's alone
+  const loop = tg.kind === 'range' ? [tg.from, tg.to] : sel.loop;
+  try {
+    if (loop && loop[1] > loop[0]) { await api('/api/transport', { action: 'loop', from: loop[0], to: loop[1] }); S.transport.loop = [loop[0] * PPQ, loop[1] * PPQ]; updateTransportUi(); }
+    // the playhead too, unless the song is playing
+    const at = tg.kind === 'position' ? tg.at : cx.playhead ?? tg.from;
+    if (at != null && !S.transport.playing) await seek(at * PPQ);
+  } catch (e) { toast(esc(e.message), 'err'); }
+  // bring the place into view in the arrangement
+  const where = (tg.from ?? tg.at ?? cx.playhead ?? null), w = $('#timeline-wrap').clientWidth;
+  if (where != null && (tx(where * PPQ) < 0 || tx(where * PPQ) > w - 60)) { S.view.scrollX = Math.max(0, where * S.view.ppb - 60); if (S.transport.playing) S.view.free = true; }
+  const known = (name) => typeof name === 'string' &&[...document.querySelectorAll('#tabs button')].some((b) => b.dataset.tab === name);
+  const tab = tg.kind === 'notes' && clip ? 'roll' : tg.kind === 'automation' ? 'auto' : tg.device ? 'devices' : known(cx.tab) ? cx.tab : tg.kind === 'clip' && clip ? 'roll' : null;
+  if (tg.kind === 'automation' && t && tg.param) { au.target = tg.param; au.view = 'edit'; }
+  if (tab) setTab(tab);
+  renderAll();
+  if (tg.kind === 'notes' && clip) {
+    const st = rollState(), want = new Set((tg.notes || []).map((n) => `${n.pitch}:${Math.round(n.start * PPQ)}:${Math.round(n.length * PPQ)}`));
+    const found = st ? st.notes.filter((n) => want.has(nkey(n))) : [];
+    if (found.length) {
+      S.roll.sel = new Set(found.map(nkey)); drawRoll(false);
+      const wrap = $('#roll-wrap'), rowH = st.t.instrument?.kind === 'drums' ? 20 : S.roll.rowH, first = found.reduce((a, n) => (n.start < a.start ? n : a));
+      wrap.scrollLeft = Math.max(0, first.start / PPQ * S.roll.ppb - 80);
+      wrap.scrollTop = Math.max(0, st.rows.findIndex((r) => r.pitch === first.pitch) * rowH - wrap.clientHeight / 2);
+      drawRollRuler();
+    }
+    if (found.length < want.size) gone.push(found.length ? `${want.size - found.length} of its ${want.size} notes` : want.size > 1 ? 'its notes' : 'its note');
+  }
+  if (tg.device && t) {
+    const card = document.querySelector(`#tab-devices [data-device="${CSS.escape(tg.device)}"]`);
+    if (!card) gone.push('its device');
+    else {
+      const names = Object.keys(tg.params || {}), knobs = names.map((n) => card.querySelector(`[data-param="${CSS.escape(n)}"]`)).filter(Boolean);
+      card.scrollIntoView({ block: 'nearest', inline: 'center' });
+      for (const el of knobs.length ? knobs : [card]) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
+    }
+  }
+  if (gone.length) toast(`Since this comment, ${gone.join(' and ')} ${gone.length > 1 || /notes$/.test(gone[0]) ? 'have' : 'has'} been changed or deleted.`, '', 6000);
+}
+
 // ----------------------------------------------------------- track headers
 function renderHeaders() {
   const key = JSON.stringify(S.project.tracks.map((t) => [t.id, t.name, t.kind, t.color, t.volume_db, t.pan, t.mute, t.solo, t.instrument?.kind])) + S.sel.track;
@@ -186,43 +456,58 @@ function renderHeaders() {
     const kind = t.kind === 'instrument' ? (t.instrument?.kind || 'instrument') : t.kind;
     d.innerHTML = `<div class="stripe" style="background:${esc(t.color || '#777')}"></div>
       <div class="body">
-        <div class="row"><span class="name" title="${esc(t.id)} — double-click to rename">${esc(t.name)}</span><span class="kind">${esc(kind)}</span>
+        <div class="row"><span class="name" title="${esc(t.name)} · ${esc(t.id)} · ${esc(kind)} — double-click to rename">${esc(t.name)}</span>${kind.startsWith('clap:') ? '' : `<span class="kind">${esc(kind)}</span>`}
           ${t.kind !== 'master' ? `<button class="mini m ${t.mute ? 'on' : ''}" title="Mute">M</button><button class="mini s ${t.solo ? 'on' : ''}" title="Solo">S</button><button class="mini x" title="Delete track">×</button>` : ''}</div>
-        <div class="row"><input type="range" min="-60" max="6" step="0.5" value="${t.volume_db}" title="Volume"><span class="db">${fmt(t.volume_db)} dB</span></div>
+        <div class="row"><input type="range" min="-60" max="6" step="0.5" value="${t.volume_db}" title="Volume · double-click to reset · right-click for automation and more"><span class="db">${fmt(t.volume_db)} dB</span></div>
       </div><canvas class="meter" width="12" height="46" data-id="${esc(t.id)}"></canvas>`;
     d.onclick = () => selectTrack(t.id);
-    d.querySelector('.name').ondblclick = () => { const n = prompt('Track name', t.name); if (n && n !== t.name) cmd({ cmd: 'set_track', track: t.id, name: n }); };
+    const rename = () => { const n = prompt('Track name', t.name); if (n && n !== t.name) cmd({ cmd: 'set_track', track: t.id, name: n }); };
+    const remove = () => { if (confirm(`Delete track "${t.name}" and its clips?`)) cmd({ cmd: 'remove_track', track: t.id }); };
+    d.querySelector('.name').ondblclick = rename;
+    d.ctx = () => ({ title: t.name, value: kind, target: T.track(t), items: [
+      ...autoItems(t.id, 'volume', ': volume'), ...autoItems(t.id, 'pan', ': pan'), null,
+      { label: 'Rename…', run: rename },
+      ...(t.kind !== 'master' ? [{ label: t.mute ? 'Unmute' : 'Mute', run: () => cmd({ cmd: 'set_track', track: t.id, mute: !t.mute }) }, { label: t.solo ? 'Unsolo' : 'Solo', run: () => cmd({ cmd: 'set_track', track: t.id, solo: !t.solo }) }, null, { label: 'Delete track…', run: remove }] : []),
+    ] });
     const m = d.querySelector('.m'), s = d.querySelector('.s'), x = d.querySelector('.x');
     if (m) m.onclick = (e) => { e.stopPropagation(); cmd({ cmd: 'set_track', track: t.id, mute: !t.mute }); };
     if (s) s.onclick = (e) => { e.stopPropagation(); cmd({ cmd: 'set_track', track: t.id, solo: !t.solo }); };
-    if (x) x.onclick = (e) => { e.stopPropagation(); if (confirm(`Delete track "${t.name}" and its clips?`)) cmd({ cmd: 'remove_track', track: t.id }); };
+    if (x) x.onclick = (e) => { e.stopPropagation(); remove(); };
     const r = d.querySelector('input[type=range]'), db = d.querySelector('.db');
-    r.onpointerdown = () => { S.sliderBusy = true; };
+    r.onpointerdown = (e) => { if (e.button === 0) S.sliderBusy = true; };
     r.oninput = () => { db.textContent = fmt(+r.value) + ' dB'; };
     r.onchange = () => { S.sliderBusy = false; cmd({ cmd: 'set_track', track: t.id, volume_db: +r.value }); };
     r.onclick = (e) => e.stopPropagation();
     r.ondblclick = () => cmd({ cmd: 'set_track', track: t.id, volume_db: 0 });
+    r.ctx = () => ({ title: `${t.name} · volume`, value: fmt(t.volume_db) + ' dB', target: { kind: 'param', label: `${t.name} · volume, ${fmt(t.volume_db)} dB`, track: t.id, params: { volume: t.volume_db } }, items: [
+      ...autoItems(t.id, 'volume'), null,
+      { label: 'Enter value…', run: () => { const v = askValue('Volume', t.volume_db, -60, 6, 'dB'); if (v !== null && v !== t.volume_db) cmd({ cmd: 'set_track', track: t.id, volume_db: v }); } },
+      { label: 'Reset to default', hint: '0 dB', disabled: t.volume_db === 0, run: () => cmd({ cmd: 'set_track', track: t.id, volume_db: 0 }) },
+    ] });
     box.appendChild(d);
   }
 }
 function selectTrack(id) {
   if (S.sel.track === id) return;
-  S.sel.track = id; S.lastHeadKey = ''; S.lastDevKey = '';
-  renderHeaders(); drawTimeline(); if (S.tab === 'devices') renderDevices(); if (S.tab === 'auto') renderAuto();
+  S.sel.track = id; S.lastHeadKey = '';
+  renderHeaders(); drawTimeline(); if (S.tab === 'devices') renderDevices(); if (S.tab === 'auto') renderAuto(); if (S.tab === 'mixer') mixer.render();
 }
 function drawMeters() {
+  // track headers and mixer strips both show meters, each at its own height
   for (const c of document.querySelectorAll('canvas.meter')) {
+    const ch_ = c.clientHeight; if (!ch_) continue;
+    if (c.height !== ch_) c.height = ch_;
     const m = S.meters[c.dataset.id]; const g = c.getContext('2d');
-    g.clearRect(0, 0, 12, 46);
+    g.clearRect(0, 0, 12, ch_);
     if (!m) continue;
     for (let ch = 0; ch < 2; ch++) {
       const db = 20 * Math.log10(Math.max(m[ch], 1e-5));
-      const h = Math.max(0, Math.min(1, (db + 54) / 60)) * 46;
+      const h = Math.max(0, Math.min(1, (db + 54) / 60)) * ch_;
       g.fillStyle = m[ch] >= 1 ? '#ff6b6b' : db > -6 ? '#ffb347' : '#5fffb0';
-      g.fillRect(ch * 6 + 1, 46 - h, 4, h);
-      m[ch] *= 0.86;
+      g.fillRect(ch * 6 + 1, ch_ - h, 4, h);
     }
   }
+  for (const m of Object.values(S.meters)) { m[0] *= 0.86; m[1] *= 0.86; }
 }
 
 // ----------------------------------------------------------------- timeline
@@ -276,6 +561,8 @@ function drawTimeline() {
       let start = clip.start, length = clip.length, row = i;
       const d = tl.drag;
       if (d && d.clip === clip.id && d.moved) { start = d.start; length = d.length; row = d.row; }
+      // while the left edge is dragged the content stays where it is: it sits `shift` ticks before the new start
+      const shift = d && d.clip === clip.id && d.moved && d.mode === 'trim' ? start - clip.start : 0;
       const x0 = tx(start), x1 = tx(start + length);
       if (x1 < 0 || x0 > w) continue;
       const cy = RULER + row * ROW + 3;
@@ -288,15 +575,16 @@ function drawTimeline() {
       g.fillStyle = '#e6e4f5'; g.font = '11px system-ui'; g.fillText(clip.name + (clip.loop_length ? ' ⟲' : '') + (clip.muted ? ' (muted)' : ''), x0 + 5, cy + 11);
       if (clip.notes.length) {
         let lo = 127, hi = 0; for (const n of clip.notes) { lo = Math.min(lo, n.pitch); hi = Math.max(hi, n.pitch); }
-        const span = Math.max(6, hi - lo), loopLen = clip.loop_length || length;
+        const full = length + shift, span = Math.max(6, hi - lo), loopLen = clip.loop_length || full;
         g.fillStyle = col;
-        for (let base = 0; base < length; base += loopLen) {
+        for (let base = 0; base < full; base += loopLen) {
           for (const n of clip.notes) {
-            if (n.start >= loopLen || base + n.start >= length) break;
-            const nx = tx(start + base + n.start), nw = Math.max(1.5, Math.min(n.length, length - base - n.start) / PPQ * S.view.ppb - 0.5);
+            if (n.start >= loopLen || base + n.start >= full) break;
+            if (base + n.start < shift) continue;
+            const nx = tx(start - shift + base + n.start), nw = Math.max(1.5, Math.min(n.length, full - base - n.start) / PPQ * S.view.ppb - 0.5);
             g.fillRect(nx, cy + 18 + (1 - (n.pitch - lo) / span) * (ch - 23), nw, 2);
           }
-          if (clip.loop_length && base > 0) { g.fillStyle = col + '90'; g.fillRect(tx(start + base), cy + 3, 1, ch - 3); g.fillStyle = col; }
+          if (clip.loop_length && base > 0) { g.fillStyle = col + '90'; g.fillRect(tx(start - shift + base), cy + 3, 1, ch - 3); g.fillStyle = col; }
         }
       } else if (clip.audio) {
         const a = clip.audio, pk = peaksFor(a.path);
@@ -307,7 +595,7 @@ function drawTimeline() {
           const half = (ch - 20) / 2, mid = cy + 16 + half, gain = Math.pow(10, (a.gain_db || 0) / 20);
           const per = pk.peaks.length / pk.seconds;
           for (let px = Math.max(0, Math.floor(x0)); px < Math.min(w, x1 - 1); px++) {
-            const s0 = (a.offset || 0) + (px - x0) * secPerPx;
+            const s0 = (a.offset || 0) + (px - x0 + shift / PPQ * S.view.ppb) * secPerPx;
             if (s0 >= pk.seconds) break;
             const b0 = Math.max(0, Math.floor(s0 * per)), b1 = Math.max(b0 + 1, Math.ceil((s0 + secPerPx) * per));
             let v = 0; for (let b = b0; b < b1 && b < pk.peaks.length; b++) v = Math.max(v, pk.peaks[b]);
@@ -320,6 +608,26 @@ function drawTimeline() {
     }
   });
   drawPlayhead(g, h);
+  updateHScroll();
+  if (S.tab === 'auto') { if (au.view === 'all') drawLanes(); else if (!au.drag) drawAuto(); } // the automation views share this view's zoom, scroll and playhead
+}
+/** Scroll the arrangement sideways by hand. While playing, this also stops the view from
+ *  jumping back to the playhead until the playhead is on screen again. */
+function scrollTimeline(px) {
+  S.view.scrollX = Math.max(0, px);
+  if (S.transport.playing) S.view.free = true;
+  drawTimeline();
+}
+function hscrollMetrics() {
+  // the scrollable width covers the song, whatever is in view now, and a few bars of room to grow
+  const total = Math.max(songEnd() / PPQ * S.view.ppb + tl.w * 0.5, S.view.scrollX + tl.w);
+  return { total, left: S.view.scrollX / total * tl.w, width: Math.max(24, tl.w / total * tl.w) };
+}
+function updateHScroll() {
+  const thumb = $('#hthumb'); if (!thumb || !tl.w) return;
+  const m = hscrollMetrics();
+  thumb.style.width = m.width + 'px'; thumb.style.transform = `translateX(${Math.min(m.left, tl.w - m.width)}px)`;
+  thumb.classList.toggle('full', m.width >= tl.w - 1);
 }
 function peaksFor(path) {
   const p = S.peaks[path];
@@ -340,7 +648,9 @@ function clipAt(x, y) {
   const tick = xt(x);
   const clip = [...t.clips].reverse().find((c) => tick >= c.start && tick < c.start + c.length) || null;
   const edge = clip && tx(clip.start + clip.length) - x < 7;
-  return { row, t, clip, edge };
+  // the left edge trims the start; on a clip too narrow for both, the right edge and moving win
+  const head = clip && !edge && x - tx(clip.start) < 7 && tx(clip.start + clip.length) - tx(clip.start) > 24;
+  return { row, t, clip, edge, head };
 }
 function snapTick(tick, fine) {
   const m = meter();
@@ -368,22 +678,37 @@ async function rulerRelease(d, fine) {
   if (b - a < grid) b = a + grid;
   await setLoop(a, b);
 }
+/** Wheel over a time axis (the arrangement, or the automation overview): Ctrl+wheel zooms around
+ *  the pointer, which is `x` pixels into the axis; Shift+wheel, a sideways swipe, or the plain
+ *  wheel over the ruler scrolls. Anything else is left to the browser. */
+function wheelTime(e, x, overRuler) {
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    const tick = xt(x);
+    S.view.ppb = Math.max(3, Math.min(240, S.view.ppb * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+    S.view.scrollX = Math.max(0, tick / PPQ * S.view.ppb - x);
+    drawTimeline();
+  } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) || overRuler) {
+    e.preventDefault();
+    scrollTimeline(S.view.scrollX + (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY));
+  }
+}
 function initTimeline() {
   const c = $('#timeline');
   c.addEventListener('mousedown', (e) => {
     const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
-    if (y < RULER) { e.preventDefault(); tl.drag = { ruler: true, t0: Math.max(0, xt(x)), t1: Math.max(0, xt(x)), x0: x, moved: false }; return; }
+    if (y < RULER) { if (e.button !== 0) return; e.preventDefault(); tl.drag = { ruler: true, t0: Math.max(0, xt(x)), t1: Math.max(0, xt(x)), x0: x, moved: false }; return; }
     const hit = clipAt(x, y);
     if (hit.t) selectTrack(hit.t.id);
     if (!hit.clip) { if (S.sel.clip) { S.sel.clip = null; drawTimeline(); drawRoll(true); } return; }
     if (S.sel.clip !== hit.clip.id) { S.sel.clip = hit.clip.id; S.roll.notes = null; drawRoll(true); }
-    tl.drag = { clip: hit.clip.id, mode: hit.edge ? 'resize' : 'move', x0: x, y0: y, orig: hit.clip, start: hit.clip.start, length: hit.clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!hit.clip.audio };
+    tl.drag = { clip: hit.clip.id, mode: hit.edge ? 'resize' : hit.head ? 'trim' : 'move', x0: x, y0: y, orig: hit.clip, start: hit.clip.start, length: hit.clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!hit.clip.audio };
     drawTimeline();
   });
   window.addEventListener('mousemove', (e) => {
     const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
     const d = tl.drag;
-    if (!d) { if (e.target === c) { const hit = clipAt(x, y); c.style.cursor = y < RULER ? 'col-resize' : hit.clip ? (hit.edge ? 'ew-resize' : 'grab') : 'default'; } return; }
+    if (!d) { if (e.target === c) { const hit = clipAt(x, y); c.style.cursor = y < RULER ? 'col-resize' : hit.clip ? (hit.edge || hit.head ? 'ew-resize' : 'grab') : 'default'; } return; }
     if (d.ruler) { d.t1 = Math.max(0, xt(x)); if (Math.abs(x - d.x0) > 4) d.moved = true; drawTimeline(); return; }
     const dt = (x - d.x0) / S.view.ppb * PPQ;
     if (Math.abs(x - d.x0) > 3 || Math.abs(y - d.y0) > 12) d.moved = true;
@@ -392,6 +717,12 @@ function initTimeline() {
       const row = Math.max(0, Math.min(S.project.tracks.length - 1, Math.floor((y - RULER) / ROW)));
       const want = d.audio ? 'audio' : 'instrument';
       d.row = S.project.tracks[row].kind === want ? row : d.row0;
+    } else if (d.mode === 'trim') {
+      // the left edge moves, the content and the end stay; an audio clip cannot start before its file
+      const a = d.orig.audio, end = d.orig.start + d.orig.length;
+      const room = a ? Math.floor((a.offset || 0) * S.project.tempo / 60 * PPQ * (a.stretch || 1) / Math.pow(2, (a.transpose || 0) / 12)) : Infinity;
+      d.start = Math.max(d.orig.start - room, Math.min(end - PPQ / 4, snapTick(d.orig.start + dt, e.altKey)));
+      d.length = end - d.start;
     } else {
       d.length = Math.max(PPQ / 4, snapTick(d.orig.start + d.orig.length + dt, e.altKey) - d.orig.start);
     }
@@ -401,6 +732,7 @@ function initTimeline() {
     const d = tl.drag; tl.drag = null;
     if (d?.ruler) { rulerRelease(d, e.metaKey || e.altKey); return; }
     if (!d || !d.moved) return;
+    if (d.mode === 'trim') { if (d.start !== d.orig.start) cmd({ cmd: 'trim_clip', clip: d.clip, start: d.start / PPQ }).then(() => { S.roll.notes = null; drawRoll(true); }); else drawTimeline(); return; }
     const c2 = { cmd: 'set_clip', clip: d.clip };
     if (d.mode === 'move') { if (d.start !== d.orig.start) c2.start = d.start / PPQ; if (d.row !== d.row0) c2.track = S.project.tracks[d.row].id; }
     else if (d.length !== d.orig.length) c2.length = d.length / PPQ;
@@ -416,21 +748,43 @@ function initTimeline() {
     if (hit.t.kind !== 'instrument') { toast(hit.t.kind === 'audio' ? 'Audio clips are added from a WAV file: use the command palette (Ctrl+K) → “Import audio”.' : 'Clips go on instrument or audio tracks.'); return; }
     const m = meter(); const start = Math.floor(xt(x) / m.bar) * m.bar;
     const res = await cmd({ cmd: 'add_clip', track: hit.t.id, start: start / PPQ, length: (m.bar * 4) / PPQ });
-    if (res) { S.sel.clip = res[0].clip; S.roll.notes = null; renderAll(); }
+    if (res) { S.sel.clip = res[0].clip; S.roll.notes = null; renderAll(); setTab('roll'); }
   });
-  c.addEventListener('wheel', (e) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const r = c.getBoundingClientRect(); const x = e.clientX - r.left; const tick = xt(x);
-      S.view.ppb = Math.max(3, Math.min(240, S.view.ppb * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
-      S.view.scrollX = Math.max(0, tick / PPQ * S.view.ppb - x);
-      drawTimeline();
-    } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-      e.preventDefault();
-      S.view.scrollX = Math.max(0, S.view.scrollX + (e.shiftKey ? e.deltaY : e.deltaX));
-      drawTimeline();
+  c.ctx = (e) => {
+    const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (y < RULER) {
+      // on the ruler: the loop when the press is inside it, else that point in time
+      const tick = Math.max(0, xt(x)), lp = S.transport.loop, here = snapTick(tick, true);
+      if (lp && tick >= lp[0] && tick < lp[1]) return { title: 'Loop', value: `${posText(lp[0])}–${posText(lp[1])}`, target: T.range(lp[0], lp[1]), items: [{ label: 'Clear loop', hint: 'double-click', run: clearLoop }] };
+      return { title: 'Position', value: posText(here), target: T.at(here), items: [{ label: 'Move the playhead here', run: () => seek(here).then(drawTimeline) }] };
     }
-  }, { passive: false });
+    const hit = clipAt(x, y); if (!hit.t) return null;
+    const at = snapTick(xt(x)), cl = hit.clip, cb = S.clipboard;
+    const paste = { label: 'Paste here', hint: cb ? cb.clip.name : 'Ctrl+V', disabled: !cb || hit.t.kind !== pasteKind(),
+      title: !cb ? 'Copy or cut a clip first' : hit.t.kind !== pasteKind() ? `The copied clip needs ${pasteKind() === 'audio' ? 'an audio' : 'an instrument'} track` : 'Paste the copied clip on this track, at this position', run: () => pasteClip(at, hit.t.id) };
+    if (!cl) return { title: hit.t.name, value: 'lane', target: T.at(at, hit.t), items: [paste] };
+    if (S.sel.clip !== cl.id) { S.sel.clip = cl.id; S.roll.notes = null; drawTimeline(); drawRoll(true); }
+    return { title: cl.name, value: cl.audio ? 'audio clip' : 'clip', target: T.clip(hit.t, cl), items: [
+      { label: 'Cut', hint: 'Ctrl+X', run: () => copyClip(true) },
+      { label: 'Copy', hint: 'Ctrl+C', run: () => copyClip() },
+      paste,
+      { label: 'Duplicate', hint: 'Ctrl+D', run: duplicateClip }, null,
+      { label: 'Split at playhead', hint: 'S', run: splitClip },
+      { label: cl.muted ? 'Unmute' : 'Mute', hint: '0', run: toggleClipMute },
+      { label: 'Delete', hint: 'Del', run: () => cmd({ cmd: 'remove_clip', clip: cl.id }) },
+    ] };
+  };
+  c.addEventListener('wheel', (e) => { const r = c.getBoundingClientRect(); wheelTime(e, e.clientX - r.left, e.clientY - r.top < RULER); }, { passive: false });
+  // scrollbar under the arrangement: drag the thumb, or click beside it to move a screen at a time
+  const bar = $('#hscroll'), thumb = $('#hthumb'); let grab = null;
+  bar.addEventListener('pointerdown', (e) => {
+    const m = hscrollMetrics(); const r = bar.getBoundingClientRect(); const x = e.clientX - r.left;
+    if (e.target !== thumb) { scrollTimeline(S.view.scrollX + (x < m.left ? -1 : 1) * tl.w * 0.85); return; }
+    grab = { x: e.clientX, scroll: S.view.scrollX, total: m.total, track: r.width }; try { thumb.setPointerCapture(e.pointerId); } catch {} thumb.classList.add('drag');
+  });
+  thumb.addEventListener('pointermove', (e) => { if (grab) scrollTimeline(grab.scroll + (e.clientX - grab.x) / grab.track * grab.total); });
+  const release = () => { grab = null; thumb.classList.remove('drag'); };
+  thumb.addEventListener('pointerup', release); thumb.addEventListener('pointercancel', release);
   new ResizeObserver(() => { drawTimeline(); drawRoll(false); if (S.tab === 'auto') renderAuto(); }).observe($('#main'));
 }
 
@@ -440,9 +794,13 @@ function rollRows(t) {
   if (t.instrument?.kind === 'drums') return DRUM_ROWS.map(([p, name]) => ({ pitch: p, name }));
   const rows = []; for (let p = 108; p >= 12; p--) rows.push({ pitch: p, name: pitchName(p) }); return rows;
 }
+// The note selection is kept as keys, not objects: the local note copies are rebuilt from the
+// server's after every edit, and a key still finds the same note afterwards.
+const nkey = (n) => `${n.pitch}:${n.start}:${n.length}`;
 function rollState() {
   const [t, clip] = S.sel.clip ? findClip(S.sel.clip) : [null, null];
   if (!clip || clip.audio) return null;
+  if (S.roll.selClip !== clip.id) { S.roll.sel = new Set(); S.roll.selClip = clip.id; }
   if (!S.roll.notes) S.roll.notes = clip.notes.map((n) => ({ ...n }));
   const rows = rollRows(t);
   return { t, clip, rows, content: clip.loop_length || clip.length, notes: S.roll.notes };
@@ -469,10 +827,15 @@ function renderClipPanel() {
     const lab = document.createElement('label'); lab.textContent = label; params.appendChild(lab);
     const r = document.createElement('input'); r.type = 'range'; r.min = min; r.max = max; r.step = step; r.value = v;
     const val = document.createElement('span'); val.className = 'val'; val.textContent = fmt(v) + ' ' + unit;
-    r.onpointerdown = () => { S.sliderBusy = true; };
+    r.onpointerdown = (e) => { if (e.button === 0) S.sliderBusy = true; };
     r.oninput = () => { val.textContent = fmt(+r.value) + ' ' + unit; };
     r.onchange = () => { S.sliderBusy = false; cmd({ cmd: 'set_clip', clip: c.id, [name]: +r.value }); };
     r.ondblclick = () => cmd({ cmd: 'set_clip', clip: c.id, [name]: def });
+    r.ctx = () => ({ title: `${c.name} · ${label.toLowerCase()}`, value: fmt(v) + ' ' + unit, items: [
+      noAuto('Clip settings belong to the clip and are not automated; automate the track volume or a device instead'), null,
+      { label: 'Enter value…', run: () => { const n = askValue(label, v, min, max, unit); if (n !== null && n !== v) cmd({ cmd: 'set_clip', clip: c.id, [name]: n }); } },
+      { label: 'Reset to default', hint: fmt(def) + ' ' + unit, disabled: v === def, run: () => cmd({ cmd: 'set_clip', clip: c.id, [name]: def }) },
+    ] });
     params.appendChild(r); params.appendChild(val);
   }
   panel.querySelector('.actions').onclick = (e) => {
@@ -504,7 +867,7 @@ function drawRoll(recenter) {
     $('#roll-title').textContent = 'Select a clip to edit its notes (double-click a lane to create one)'; return;
   }
   const { t, clip, rows, content, notes } = st; const R = S.roll;
-  $('#roll-title').innerHTML = `<b>${esc(clip.id)}</b> · ${notes.length} notes${clip.loop_length ? ' · looped' : ''}`;
+  $('#roll-title').innerHTML = `<b>${esc(clip.id)}</b> · ${notes.length} notes${R.sel.size ? ` · ${notes.filter((n) => R.sel.has(nkey(n))).length} selected` : ''}${clip.loop_length ? ' · looped' : ''}`;
   const rowH = t.instrument?.kind === 'drums' ? 20 : R.rowH;
   const w = Math.max(wrap.clientWidth, KEYS_W + content / PPQ * R.ppb + 40), h = rows.length * rowH;
   const g = sizeCanvas(c, w, h);
@@ -528,7 +891,15 @@ function drawRoll(recenter) {
     const i = rows.findIndex((r) => r.pitch === n.pitch); if (i < 0) continue;
     const nx = x(n.start), nw = Math.max(3, n.length / PPQ * R.ppb - 1);
     g.globalAlpha = 0.35 + 0.65 * n.velocity / 127; g.fillStyle = col; g.fillRect(nx, i * rowH + 1, nw, rowH - 3);
-    g.globalAlpha = 1; g.strokeStyle = n === R.drag?.note ? '#fff' : '#0008'; g.strokeRect(nx + 0.5, i * rowH + 1.5, nw - 1, rowH - 4);
+    const picked = R.sel.has(nkey(n)) || (R.drag?.picked && R.drag.group.some((q) => q.n === n));
+    g.globalAlpha = 1;
+    if (picked) { g.fillStyle = 'rgba(255,255,255,.28)'; g.fillRect(nx, i * rowH + 1, nw, rowH - 3); }
+    g.strokeStyle = picked || n === R.drag?.note ? '#fff' : '#0008'; g.strokeRect(nx + 0.5, i * rowH + 1.5, nw - 1, rowH - 4);
+  }
+  if (R.drag?.mode === 'marquee' && R.drag.moved) {
+    const d = R.drag; const mx = Math.min(d.x0, d.x1), my = Math.min(d.y0, d.y1), mw = Math.abs(d.x1 - d.x0), mh = Math.abs(d.y1 - d.y0);
+    g.fillStyle = 'rgba(255,255,255,.08)'; g.fillRect(mx, my, mw, mh);
+    g.strokeStyle = '#fff'; g.setLineDash([4, 3]); g.strokeRect(mx + 0.5, my + 0.5, mw, mh); g.setLineDash([]);
   }
   // playhead inside the clip
   const tick = nowTick() - clip.start;
@@ -586,6 +957,11 @@ function commitNotes() {
   const notes = st.notes.map((n) => ({ pitch: n.pitch, start: n.start / PPQ, length: n.length / PPQ, velocity: n.velocity }));
   cmd({ cmd: 'set_notes', clip: st.clip.id, notes });
 }
+// Shift as seen by the keyboard. Some embedded views deliver mouse events without their modifier
+// flags, so the piano roll trusts either source.
+const held = { shift: false };
+for (const type of ['keydown', 'keyup']) window.addEventListener(type, (e) => { held.shift = e.key === 'Shift' ? type === 'keydown' : e.shiftKey; }, true);
+window.addEventListener('blur', () => { held.shift = false; });
 function initRoll() {
   const c = $('#roll');
   const locate = (e) => {
@@ -597,20 +973,42 @@ function initRoll() {
     const edge = note && (note.start + note.length - tick) / PPQ * S.roll.ppb < Math.min(6, note.length / PPQ * S.roll.ppb / 2);
     return { st, x, y, row, tick, note, edge };
   };
-  const removeNote = (h) => { h.st.notes.splice(h.st.notes.indexOf(h.note), 1); S.roll.hover = null; commitNotes(); drawRoll(false); };
+  const chosen = (st) => st.notes.filter((n) => S.roll.sel.has(nkey(n)));
+  // the note under the pointer is part of a selection of two or more
+  const inGroup = (h) => !!h.note && S.roll.sel.has(nkey(h.note)) && chosen(h.st).length > 1;
+  // removing a selected note removes the whole selection
+  const removeNote = (h) => {
+    const gone = S.roll.sel.has(nkey(h.note)) ? chosen(h.st) : [h.note];
+    S.roll.notes = h.st.notes.filter((n) => !gone.includes(n)); S.roll.sel.clear(); S.roll.hover = null; commitNotes(); drawRoll(false);
+  };
   c.addEventListener('mousedown', (e) => {
     const h = locate(e); if (!h || !h.row) return;
     // delete on the press itself: right button, or Ctrl+click (the Mac trackpad "right click").
     // Waiting for the contextmenu event is unreliable in embedded views and on trackpads.
+    // A right press on one of several selected notes, or beside the notes, opens the menu instead (see c.ctx).
+    if (e.button === 2 && (!h.note || inGroup(h))) { e.preventDefault(); return; }
     if (e.button === 2 || (e.button === 0 && e.ctrlKey && !e.metaKey)) { e.preventDefault(); if (h.note) removeNote(h); return; }
     if (e.button !== 0) return;
     if (h.x < KEYS_W) { audition(h.st.t.id, h.row.pitch); return; }
-    const R = S.roll; const snap = (t) => Math.max(0, Math.round(t / R.grid) * R.grid);
-    if (h.note) { R.drag = { note: h.note, mode: h.edge ? 'resize' : 'move', tick0: h.tick, start0: h.note.start, len0: h.note.length, changed: false }; }
-    else {
+    const R = S.roll;
+    const member = (n) => ({ n, start: n.start, length: n.length, row: h.st.rows.findIndex((r) => r.pitch === n.pitch) });
+    if (e.shiftKey || held.shift) {
+      // Shift: click a note to add it to (or take it out of) the selection, drag from empty space for a rectangle
+      e.preventDefault();
+      if (h.note) { const k = nkey(h.note); if (!R.sel.delete(k)) R.sel.add(k); }
+      else R.drag = { mode: 'marquee', x0: h.x, y0: h.y, x1: h.x, y1: h.y, base: new Set(R.sel), moved: false };
+      drawRoll(false); return;
+    }
+    if (h.note) {
+      // a selected note carries the whole selection with it; any other note is edited alone
+      const picked = R.sel.has(nkey(h.note));
+      if (!picked) R.sel.clear();
+      R.drag = { note: h.note, group: (picked ? chosen(h.st) : [h.note]).map(member), picked, mode: h.edge ? 'resize' : 'move', tick0: h.tick, row0: h.st.rows.indexOf(h.row), dt: 0, dr: 0, dl: 0, changed: false };
+    } else {
+      if (R.sel.size) { R.sel.clear(); drawRoll(false); return; }  // a click on empty space first lets go of the selection
       if (h.tick >= h.st.content) return;
       const note = { pitch: h.row.pitch, start: Math.floor(h.tick / R.grid) * R.grid, length: R.lastLen, velocity: 100 };
-      h.st.notes.push(note); R.drag = { note, mode: 'resize', tick0: note.start + note.length, start0: note.start, len0: note.length, changed: true, snap };
+      h.st.notes.push(note); R.drag = { note, group: [member(note)], mode: 'resize', tick0: note.start + note.length, dt: 0, dr: 0, dl: 0, changed: true };
       audition(h.st.t.id, note.pitch);
     }
     drawRoll(false);
@@ -619,134 +1017,91 @@ function initRoll() {
     const R = S.roll; const d = R.drag;
     if (!d) { if (e.target === c) { const h = locate(e); R.hover = h?.note || null; c.style.cursor = h?.note ? (h.edge ? 'ew-resize' : 'grab') : h && h.x < KEYS_W ? 'pointer' : 'crosshair'; } return; }
     const h = locate(e); if (!h) return;
+    if (d.mode === 'marquee') {
+      d.x1 = Math.max(KEYS_W, h.x); d.y1 = h.y; if (Math.abs(d.x1 - d.x0) + Math.abs(d.y1 - d.y0) > 3) d.moved = true;
+      const rowH = h.st.t.instrument?.kind === 'drums' ? 20 : R.rowH;
+      const x0 = Math.min(d.x0, d.x1), x1 = Math.max(d.x0, d.x1), y0 = Math.min(d.y0, d.y1), y1 = Math.max(d.y0, d.y1);
+      R.sel = new Set(d.base);
+      for (const n of h.st.notes) {
+        const i = h.st.rows.findIndex((r) => r.pitch === n.pitch); if (i < 0) continue;
+        const nx = KEYS_W + n.start / PPQ * R.ppb, nw = Math.max(3, n.length / PPQ * R.ppb - 1);
+        if (nx < x1 && nx + nw > x0 && i * rowH < y1 && (i + 1) * rowH > y0) R.sel.add(nkey(n));
+      }
+      drawRoll(false); return;
+    }
     // Cmd (or Alt) while dragging: free of the grid, in 5-tick steps (about 1/200 of a beat)
     const fine = e.metaKey || e.altKey;
     const snap = (t) => (fine ? Math.round(t / 5) * 5 : Math.round(t / R.grid) * R.grid);
+    const lead = d.group.find((q) => q.n === d.note);
     if (d.mode === 'move') {
-      const ns = Math.max(0, snap(d.start0 + h.tick - d.tick0));
-      if (ns !== d.note.start) { d.note.start = ns; d.changed = true; }
-      if (h.row && h.row.pitch !== d.note.pitch) { d.note.pitch = h.row.pitch; d.changed = true; audition(h.st.t.id, d.note.pitch, d.note.velocity, 120); }
+      // the grabbed note snaps; the rest of the selection keeps its distance from it
+      const dt = Math.max(snap(lead.start + h.tick - d.tick0) - lead.start, -Math.min(...d.group.map((q) => q.start)));
+      const placed = d.group.filter((q) => q.row >= 0).map((q) => q.row);
+      const dr = h.row ? Math.max(-Math.min(...placed), Math.min(h.st.rows.length - 1 - Math.max(...placed), h.st.rows.indexOf(h.row) - d.row0)) : d.dr;
+      if (dt !== d.dt || dr !== d.dr) {
+        const repitched = dr !== d.dr; d.dt = dt; d.dr = dr; d.changed = true;
+        for (const q of d.group) { q.n.start = q.start + dt; if (q.row >= 0) q.n.pitch = h.st.rows[q.row + dr].pitch; }
+        if (repitched) audition(h.st.t.id, d.note.pitch, d.note.velocity, 120);
+      }
     } else {
-      const nl = Math.max(fine ? 10 : R.grid, snap(d.len0 + h.tick - d.tick0));
-      if (nl !== d.note.length) { d.note.length = nl; d.changed = true; }
+      const min = fine ? 10 : R.grid;
+      const dl = Math.max(min, snap(lead.length + h.tick - d.tick0)) - lead.length;
+      if (dl !== d.dl) { d.dl = dl; d.changed = true; for (const q of d.group) q.n.length = Math.max(min, q.length + dl); }
     }
     drawRoll(false);
   });
   window.addEventListener('mouseup', () => {
     const d = S.roll.drag; if (!d) return;
-    S.roll.drag = null; S.roll.lastLen = d.note.length;
+    S.roll.drag = null;
+    if (d.mode === 'marquee') { drawRoll(false); return; }
+    S.roll.lastLen = d.note.length;
+    if (d.picked) S.roll.sel = new Set(d.group.map((q) => nkey(q.n)));
     if (d.changed) commitNotes(); else drawRoll(false);
   });
+  // The menu is for the selected notes (pressed on one of several, or beside the notes) or, with
+  // nothing selected, for the clip. A right press on any other note deletes it, as it does on a
+  // note that is selected alone.
+  c.ctx = (e) => {
+    const h = locate(e); if (!h || h.x < KEYS_W) return null;
+    const picked = chosen(h.st);
+    if (h.note && !inGroup(h)) return null;
+    if (!picked.length) return { title: h.st.clip.name, value: 'clip', target: T.clip(h.st.t, h.st.clip), items: [] };
+    return { title: `${picked.length} selected note${picked.length > 1 ? 's' : ''}`, value: h.st.clip.name, target: T.notes(h.st, picked), items: [
+      { label: 'Delete', hint: 'Del', run: () => { S.roll.notes = h.st.notes.filter((n) => !picked.includes(n)); S.roll.sel.clear(); S.roll.hover = null; commitNotes(); drawRoll(false); } },
+      { label: 'Deselect', hint: 'Esc', run: () => { S.roll.sel.clear(); drawRoll(false); } },
+    ] };
+  };
   c.addEventListener('contextmenu', (e) => e.preventDefault());
   c.addEventListener('mouseleave', () => { S.roll.hover = null; });
   let velTimer = null;
   c.addEventListener('wheel', (e) => {
     const h = locate(e); if (!h?.note || e.ctrlKey) return;
     e.preventDefault();
-    h.note.velocity = Math.max(1, Math.min(127, h.note.velocity + (e.deltaY < 0 ? 6 : -6)));
+    for (const n of S.roll.sel.has(nkey(h.note)) ? chosen(h.st) : [h.note]) n.velocity = Math.max(1, Math.min(127, n.velocity + (e.deltaY < 0 ? 6 : -6)));
     drawRoll(false); clearTimeout(velTimer); velTimer = setTimeout(commitNotes, 500);
   }, { passive: false });
   $('#grid').onchange = (e) => { S.roll.grid = +e.target.value; S.roll.lastLen = S.roll.grid; drawRoll(false); };
 }
 
 // ------------------------------------------------------------------ devices
-function isLog(p) { return !p.options && p.min > 0 && p.max / p.min >= 100; }
-function toSlider(p, v) { return isLog(p) ? Math.round(1000 * Math.log(v / p.min) / Math.log(p.max / p.min)) : v; }
-function fromSlider(p, s) { return isLog(p) ? p.min * Math.pow(p.max / p.min, s / 1000) : s; }
-function renderDevices() {
-  const box = $('#tab-devices'); const t = S.sel.track && track(S.sel.track);
-  if (!t || !S.registry) { box.innerHTML = '<p class="dim">Select a track.</p>'; return; }
-  const key = JSON.stringify([t.id, t.instrument, t.effects, S.project.tracks.map((x) => x.id)]);
-  if (key === S.lastDevKey || S.sliderBusy) return;
-  S.lastDevKey = key; box.innerHTML = '';
-  const devs = [...(t.instrument ? [t.instrument] : []), ...t.effects];
-  devs.forEach((d, idx) => {
-    const spec = S.registry.devices.find((s) => s.kind === d.kind); if (!spec) return;
-    const isInst = spec.instrument; const fxIndex = isInst ? -1 : t.effects.indexOf(d);
-    const card = document.createElement('div'); card.className = 'dev' + (d.bypass ? ' bypassed' : '');
-    const others = S.project.tracks.filter((x) => x.id !== t.id && x.kind !== 'master');
-    card.innerHTML = `<h3>${esc(d.kind)} <span class="id">${esc(d.id)}</span>
-        ${isInst ? '' : `<button class="btn small" data-a="left" title="Move earlier in the chain" ${fxIndex === 0 ? 'disabled' : ''}>◀</button><button class="btn small" data-a="right" title="Move later" ${fxIndex === t.effects.length - 1 ? 'disabled' : ''}>▶</button><button class="btn small ${d.bypass ? '' : 'on'}" data-a="bypass" title="Bypass">${d.bypass ? 'Off' : 'On'}</button><button class="btn small danger" data-a="remove" title="Remove">×</button>`}</h3>
-      <div class="opts">
-        ${spec.presets.length ? `<select data-a="preset"><option value="">Preset…</option>${spec.presets.map((p) => `<option>${esc(p[0])}</option>`).join('')}</select>` : ''}
-        ${d.kind === 'compressor' ? `<select data-a="sidechain" title="Sidechain key"><option value="">Sidechain: none</option>${others.map((x) => `<option value="${esc(x.id)}" ${d.sidechain === x.id ? 'selected' : ''}>Key: ${esc(x.name)}</option>`).join('')}</select>` : ''}
-        ${d.kind === 'sampler' ? `<span class="dim">${d.zones?.length ? d.zones.length + ' zones' : esc(d.sample || 'no sample')}</span><button class="btn small" data-a="mapfolder" title="Build a key and velocity map from the WAV files in a project folder">Map folder…</button>${d.zones?.length ? '<button class="btn small" data-a="clearzones">Clear map</button>' : ''}` : ''}
-      </div>${d.zones?.length ? '<canvas class="zonemap" title="Sample map: keys left to right (C0 to C8), velocity bottom to top"></canvas>' : ''}<div class="params"></div>`;
-    if (d.zones?.length) drawZoneMap(card.querySelector('.zonemap'), d.zones);
-    const params = card.querySelector('.params');
-    for (const p of spec.params) {
-      const v = d.params[p.name] ?? p.default;
-      const lab = document.createElement('label'); lab.textContent = p.name; lab.title = p.desc; params.appendChild(lab);
-      if (p.options) {
-        const sel = document.createElement('select'); sel.innerHTML = p.options.map((o, i) => `<option value="${i}" ${Math.round(v) === i ? 'selected' : ''}>${esc(o)}</option>`).join('');
-        sel.onchange = () => cmd({ cmd: 'set_device', device: d.id, params: { [p.name]: +sel.value } }); params.appendChild(sel);
-      } else {
-        const r = document.createElement('input'); r.type = 'range';
-        if (isLog(p)) { r.min = 0; r.max = 1000; r.step = 1; } else { r.min = p.min; r.max = p.max; r.step = (p.max - p.min) > 20 && Number.isInteger(p.min) && Number.isInteger(p.max) && ['st', 'oct', 'voices', 'note'].includes(p.unit) ? 1 : (p.max - p.min) / 500; }
-        r.value = toSlider(p, v); r.title = p.desc;
-        const val = document.createElement('span'); val.className = 'val'; val.textContent = fmt(v) + (p.unit ? ' ' + p.unit : '');
-        const read = () => { let x = fromSlider(p, +r.value); if (r.step === '1' && !isLog(p)) x = Math.round(x); return Math.min(p.max, Math.max(p.min, +x.toPrecision(5))); };
-        r.onpointerdown = () => { S.sliderBusy = true; };
-        r.oninput = () => { val.textContent = fmt(read()) + (p.unit ? ' ' + p.unit : ''); };
-        r.onchange = () => { S.sliderBusy = false; cmd({ cmd: 'set_device', device: d.id, params: { [p.name]: read() } }); };
-        r.ondblclick = () => cmd({ cmd: 'set_device', device: d.id, params: { [p.name]: p.default } });
-        params.appendChild(r); params.appendChild(val);
-      }
-    }
-    card.addEventListener('click', (e) => {
-      const a = e.target.dataset?.a; if (!a || e.target.tagName === 'SELECT') return;
-      if (a === 'bypass') cmd({ cmd: 'set_device', device: d.id, bypass: !d.bypass });
-      if (a === 'remove') cmd({ cmd: 'remove_device', device: d.id });
-      if (a === 'clearzones') cmd({ cmd: 'set_device', device: d.id, zones: null });
-      if (a === 'mapfolder') {
-        const folder = prompt('Folder inside the project that holds the WAV files (for example samples/fm-piano).\nNote names and velocity layers are read from the file names (C3, F#2, vl2, pp…ff).', 'samples/fm-piano');
-        if (!folder) return;
-        const match = prompt('Only use files whose name contains (leave empty for all):', '');
-        if (match === null) return;
-        cmd({ cmd: 'set_device', device: d.id, zones: match ? { folder, match } : { folder } });
-      }
-      if (a === 'left') cmd({ cmd: 'set_device', device: d.id, index: fxIndex - 1 });
-      if (a === 'right') cmd({ cmd: 'set_device', device: d.id, index: fxIndex + 1 });
-    });
-    card.addEventListener('change', (e) => {
-      const a = e.target.dataset?.a;
-      if (a === 'preset' && e.target.value) cmd({ cmd: 'set_device', device: d.id, preset: e.target.value });
-      if (a === 'sidechain') cmd({ cmd: 'set_device', device: d.id, sidechain: e.target.value || null });
-    });
-    box.appendChild(card);
-  });
-  const add = document.createElement('div'); add.className = 'dev add';
-  add.innerHTML = `<h3>Add effect</h3>${S.registry.devices.filter((s) => !s.instrument).map((s) => `<button class="btn small" data-kind="${s.kind}" title="${esc(s.desc)}">+ ${s.kind}</button>`).join('')}
-    ${t.sends.length || S.project.tracks.some((x) => x.kind === 'bus' && x.id !== t.id) ? `<h3 style="margin-top:8px">Sends</h3>${S.project.tracks.filter((x) => x.kind === 'bus' && x.id !== t.id).map((b) => { const s = t.sends.find((s) => s.target === b.id); return `<label class="field">${esc(b.name)} <input type="range" data-send="${esc(b.id)}" min="-60" max="6" step="1" value="${s ? s.gain_db : -60}"> <span class="val">${s ? fmt(s.gain_db) + ' dB' : 'off'}</span></label>`; }).join('')}` : ''}`;
-  add.addEventListener('click', (e) => { const k = e.target.dataset?.kind; if (k) cmd({ cmd: 'add_device', track: t.id, kind: k }); });
-  add.querySelectorAll('input[data-send]').forEach((r) => {
-    r.onpointerdown = () => { S.sliderBusy = true; };
-    r.oninput = () => { r.nextElementSibling.textContent = +r.value <= -60 ? 'off' : r.value + ' dB'; };
-    r.onchange = () => { S.sliderBusy = false; if (+r.value <= -60) { if (t.sends.some((s) => s.target === r.dataset.send)) cmd({ cmd: 'remove_send', track: t.id, target: r.dataset.send }); } else cmd({ cmd: 'set_send', track: t.id, target: r.dataset.send, gain_db: +r.value }); };
-  });
-  box.appendChild(add);
-}
-
-function drawZoneMap(cv, zones) {
-  const w = 318, h = 74; const g = sizeCanvas(cv, w, h);
-  const kx = (k) => (Math.max(12, Math.min(109, k)) - 12) / 97 * w, vy = (v) => h - 12 - (v / 127) * (h - 14);
-  g.fillStyle = '#0b0a16'; g.fillRect(0, 0, w, h);
-  zones.forEach((z, i) => {
-    const x0 = kx(z.lo), x1 = kx(z.hi + 1), y0 = vy(z.vel_hi), y1 = vy(z.vel_lo - 1);
-    g.fillStyle = `hsla(${(z.root * 29 + (z.vel_lo > 1 ? 40 : 0)) % 360}, 70%, 60%, .45)`; g.fillRect(x0 + 0.5, y0 + 0.5, Math.max(1, x1 - x0 - 1), Math.max(1, y1 - y0 - 1));
-    const rx = (kx(z.root) + kx(z.root + 1)) / 2; g.fillStyle = '#fff'; g.fillRect(rx - 0.5, y0 + 1, 1, y1 - y0 - 2);
-  });
-  g.fillStyle = '#6f6b95'; g.font = '9px ui-monospace, monospace'; g.textBaseline = 'alphabetic';
-  for (let c = 12; c <= 108; c += 12) { g.fillRect(kx(c), h - 11, 1, 3); g.fillText('C' + (c / 12 - 1), kx(c) + 2, h - 2); }
-}
+// The panels themselves live in devices.js; this file hands them the project and the socket.
+function wsSend(obj) { if (!S.ws || S.ws.readyState !== 1) return false; S.ws.send(JSON.stringify(obj)); return true; }
+function renderDevices() { rack.render($('#tab-devices'), S.sel.track && track(S.sel.track)); }
 
 // --------------------------------------------------------------- automation
-const au = { key: '', target: 'volume', points: [], drag: null, w: 0, h: 0 };
+// The Automation tab has two views: 'all', every lane of the song on one timeline (what the tab
+// opens on), and 'edit', one lane of the selected track, large enough to draw in.
+const au = { view: 'all', key: '', target: 'volume', points: [], drag: null, w: 0, h: 0 };
+function setAutoView(view) {
+  au.view = view; au.key = ''; au.drag = null;
+  $('#auto-all').classList.toggle('hidden', view !== 'all'); $('#auto-edit').classList.toggle('hidden', view !== 'edit');
+  renderAuto();
+}
 function autoTargets(t) {
   const list = [{ id: 'volume', name: 'Track volume', min: -60, max: 6, unit: 'dB', now: t.volume_db }, { id: 'pan', name: 'Track pan', min: -1, max: 1, unit: '', now: t.pan }];
   for (const d of [...(t.instrument ? [t.instrument] : []), ...t.effects]) {
     const spec = S.registry?.devices.find((s) => s.kind === d.kind); if (!spec) continue;
-    for (const p of spec.params) list.push({ id: `${d.id}:${p.name}`, name: `${d.id.split('/').pop()} · ${p.name}`, min: p.min, max: p.max, unit: p.unit || '', log: isLog(p), step: !!p.options, now: d.params[p.name] ?? p.default });
+    for (const p of spec.params) list.push({ id: `${d.id}:${p.name}`, name: `${d.id.split('/').pop()} · ${p.name}`, min: p.min, max: p.max, unit: p.unit || '', log: rack.isLog(p), step: !!p.options, now: d.params[p.name] ?? p.default });
   }
   return list;
 }
@@ -755,14 +1110,17 @@ function autoCtx() {
   const targets = autoTargets(t);
   const tg = targets.find((x) => x.id === au.target) || targets[0];
   const end = songEnd();
-  const x = (tick) => 44 + tick / end * (au.w - 56), tickAt = (px) => Math.max(0, Math.min(end, (px - 44) / (au.w - 56) * end));
+  // the editor is on the arrangement's time axis: same zoom, same scroll, same left edge as the overview
+  const x = (tick) => LANE_GUT + tx(tick), tickAt = (px) => Math.max(0, xt(px - LANE_GUT));
   const norm = (v) => (tg.log ? Math.log(Math.max(v, tg.min) / tg.min) / Math.log(tg.max / tg.min) : (v - tg.min) / (tg.max - tg.min));
   const y = (v) => 10 + (1 - norm(v)) * (au.h - 20);
   const valAt = (py) => { const n = Math.max(0, Math.min(1, 1 - (py - 10) / (au.h - 20))); let v = tg.log ? tg.min * Math.pow(tg.max / tg.min, n) : tg.min + n * (tg.max - tg.min); if (tg.step) v = Math.round(v); return +v.toPrecision(4); };
   return { t, targets, tg, end, x, tickAt, y, valAt };
 }
 function renderAuto() {
+  if (au.view === 'all') { drawLanes(); return; }
   const c = autoCtx(); const sel = $('#auto-target');
+  $('#auto-track').textContent = c ? c.t.name : '';
   if (!c) { sel.innerHTML = ''; return; }
   const lanes = new Set(c.t.automation.map((l) => l.target));
   const key = JSON.stringify([c.t.id, c.targets.map((x) => x.id), [...lanes]]);
@@ -780,22 +1138,31 @@ function drawAuto() {
   const g = sizeCanvas($('#auto'), au.w, au.h); const c = autoCtx();
   g.fillStyle = '#100e1e'; g.fillRect(0, 0, au.w, au.h);
   if (!c) return;
-  const m = meter(); const bars = Math.ceil(c.end / m.bar); const every = Math.max(1, Math.ceil(bars / ((au.w - 56) / 34)));
+  const m = meter(); const G = LANE_GUT;
+  const barPx = m.bar / PPQ * S.view.ppb, every = barPx < 14 ? 8 : barPx < 28 ? 4 : barPx < 56 ? 2 : 1;
+  const firstBar = Math.max(0, Math.floor(xt(0) / m.bar)), lastBar = Math.ceil(xt(au.w - G) / m.bar);
   g.font = '10px ui-monospace, monospace'; g.textBaseline = 'middle';
-  for (let b = 0; b <= bars; b += every) { const px = Math.round(c.x(b * m.bar)) + 0.5; g.strokeStyle = '#232044'; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke(); g.fillStyle = '#6f6b95'; g.fillText(String(b + 1), px + 3, au.h - 6); }
-  g.fillStyle = '#8f8bb5'; g.fillText(fmt(c.tg.max), 4, 10); g.fillText(fmt(c.tg.min), 4, au.h - 18);
+  g.fillStyle = '#0d0b19'; g.fillRect(0, 0, G, au.h); g.strokeStyle = '#232044'; g.beginPath(); g.moveTo(G - 0.5, 0); g.lineTo(G - 0.5, au.h); g.stroke();
+  g.save(); g.beginPath(); g.rect(G, 0, au.w - G, au.h); g.clip();
+  if (c.x(c.end) < au.w) { g.fillStyle = 'rgba(0,0,0,.22)'; g.fillRect(Math.max(G, c.x(c.end)), 0, au.w, au.h); } // past the end of the song
+  for (let b = firstBar - (firstBar % every); b <= lastBar; b += every) { const px = Math.round(c.x(b * m.bar)) + 0.5; g.strokeStyle = '#232044'; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke(); g.fillStyle = '#6f6b95'; g.fillText(String(b + 1), px + 3, au.h - 6); }
   const pts = au.points; const col = c.t.color || '#5fd4ff';
   if (!pts.length) {
-    const py = Math.round(c.y(c.tg.now)) + 0.5; g.setLineDash([5, 5]); g.strokeStyle = '#6f6b95'; g.beginPath(); g.moveTo(44, py); g.lineTo(au.w - 12, py); g.stroke(); g.setLineDash([]);
-    g.fillStyle = '#6f6b95'; g.font = '12px system-ui'; g.fillText(`No automation: ${c.tg.name} stays at ${fmt(c.tg.now)} ${c.tg.unit}. Click to add a point.`, 60, Math.max(16, py - 12));
+    const py = Math.round(c.y(c.tg.now)) + 0.5; g.setLineDash([5, 5]); g.strokeStyle = '#6f6b95'; g.beginPath(); g.moveTo(G, py); g.lineTo(au.w, py); g.stroke(); g.setLineDash([]);
+    g.fillStyle = '#6f6b95'; g.font = '12px system-ui'; g.fillText(`No automation: ${c.tg.name} stays at ${fmt(c.tg.now)} ${c.tg.unit}. Click to add a point.`, G + 16, Math.max(16, py - 12));
   } else {
     g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath();
-    g.moveTo(44, c.y(pts[0].value));
+    g.moveTo(G, c.y(pts[0].value));
     pts.forEach((p, i) => { g.lineTo(c.x(p.time), c.y(p.value)); if (p.hold && pts[i + 1]) g.lineTo(c.x(pts[i + 1].time), c.y(p.value)); });
-    g.lineTo(au.w - 12, c.y(pts[pts.length - 1].value)); g.stroke(); g.lineWidth = 1;
+    g.lineTo(Math.max(au.w, c.x(pts[pts.length - 1].time)), c.y(pts[pts.length - 1].value)); g.stroke(); g.lineWidth = 1;
     for (const p of pts) { g.fillStyle = p === au.drag?.point ? '#fff' : col; g.beginPath(); g.arc(c.x(p.time), c.y(p.value), 4.5, 0, 7); g.fill(); if (p.hold) { g.strokeStyle = '#fff'; g.strokeRect(c.x(p.time) - 6.5, c.y(p.value) - 6.5, 13, 13); } }
   }
-  const px = Math.round(c.x(Math.min(c.end, nowTick()))) + 0.5; g.strokeStyle = '#ff5fa2'; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke();
+  const px = Math.round(c.x(nowTick())) + 0.5; g.strokeStyle = '#ff5fa2'; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke();
+  g.restore();
+  // gutter: the control and the ends of its range
+  g.font = '10px ui-monospace, monospace'; g.textAlign = 'right'; g.fillStyle = '#8f8bb5';
+  g.fillText(`${fmt(c.tg.max)} ${c.tg.unit}`, G - 8, 10); g.fillText(`${fmt(c.tg.min)} ${c.tg.unit}`, G - 8, au.h - 10);
+  g.textAlign = 'left'; g.font = '12px system-ui'; g.fillStyle = '#e6e4f5'; g.save(); g.beginPath(); g.rect(0, 0, G - 8, au.h); g.clip(); g.fillText(c.tg.name, 10, au.h / 2); g.restore();
   const d = au.drag?.point; $('#auto-read').textContent = d ? `${posText(d.time)} → ${fmt(d.value)} ${c.tg.unit}` : pts.length ? `${pts.length} point${pts.length > 1 ? 's' : ''}` : '';
 }
 function commitAuto() {
@@ -804,12 +1171,19 @@ function commitAuto() {
   if (!au.points.length) { if (c.t.automation.some((l) => l.target === au.target)) cmd({ cmd: 'clear_automation', track: c.t.id, target: au.target }); else drawAuto(); return; }
   cmd({ cmd: 'set_automation', track: c.t.id, target: au.target, points: au.points.map((p) => ({ time: p.time / PPQ, value: p.value, hold: !!p.hold })) });
 }
+/** Show the Automation tab's editor on the lane of one control ("volume", "pan" or "<device id>:<param>"). */
+function openAutomation(trackId, target) {
+  if (!track(trackId)) return;
+  selectTrack(trackId);
+  au.target = target; au.view = 'edit';
+  setTab('auto');
+}
 function initAuto() {
   const cv = $('#auto');
   const hit = (e) => { const c = autoCtx(); if (!c) return null; const r = cv.getBoundingClientRect(); const px = e.clientX - r.left, py = e.clientY - r.top; const point = au.points.find((p) => Math.hypot(c.x(p.time) - px, c.y(p.value) - py) < 8); return { c, px, py, point }; };
   const snap = (tick, fine) => { const g = fine ? PPQ / 4 : meter().beat; return Math.round(tick / g) * g; };
   cv.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return; const h = hit(e); if (!h) return;
+    if (e.button !== 0) return; const h = hit(e); if (!h || (!h.point && h.px < LANE_GUT)) return;
     let point = h.point;
     if (!point) {
       // one point per position: clicking above or below an existing point moves that point
@@ -826,8 +1200,152 @@ function initAuto() {
   });
   window.addEventListener('mouseup', () => { const d = au.drag; if (!d) return; au.drag = null; if (d.changed) commitAuto(); else drawAuto(); });
   cv.addEventListener('contextmenu', (e) => { e.preventDefault(); const h = hit(e); if (h?.point) { au.points.splice(au.points.indexOf(h.point), 1); commitAuto(); } });
+  // the editor has nothing to scroll up or down, so the plain wheel moves through the song as well
+  cv.addEventListener('wheel', (e) => { const r = cv.getBoundingClientRect(); wheelTime(e, e.clientX - r.left - LANE_GUT, true); }, { passive: false });
   $('#auto-target').onchange = (e) => { au.target = e.target.value; renderAuto(); };
   $('#auto-clear').onclick = () => { au.points = []; commitAuto(); };
+  $('#auto-back').onclick = () => setAutoView('all');
+}
+
+// ------------------------------------------------------ automation overview
+// Every automation lane of the song, one row each, on the time axis of the arrangement above:
+// same zoom, same scroll, same left edge, so a curve sits right under the clips it shapes.
+// This is what the Automation tab opens on; a double-click on a lane opens it in the editor.
+const LANE_H = 48, LANE_GUT = 250; // the gutter is as wide as the track headers
+const lv = { rows: [], drag: null };
+function laneRows() {
+  const rows = [];
+  for (const t of S.project.tracks) {
+    if (!t.automation.length) continue;
+    const targets = autoTargets(t);
+    for (const lane of t.automation) {
+      if (!lane.points.length) continue;
+      // a lane whose device is not in the registry still shows, scaled to its own values
+      const vs = lane.points.map((p) => p.value);
+      rows.push({ t, lane, tg: targets.find((x) => x.id === lane.target) || { id: lane.target, name: lane.target, min: Math.min(...vs), max: Math.max(...vs), unit: '' } });
+    }
+  }
+  return rows;
+}
+const laneNorm = (tg, v) => {
+  if (!(tg.max > tg.min)) return 0.5;
+  const n = tg.log ? Math.log(Math.max(v, tg.min) / tg.min) / Math.log(tg.max / tg.min) : (v - tg.min) / (tg.max - tg.min);
+  return Math.max(0, Math.min(1, n));
+};
+/** Value of a lane at a tick, as the engine plays it: flat outside the points, ramps between them, steps after a hold point. */
+function laneValue(pts, tick) {
+  if (tick <= pts[0].time) return pts[0].value;
+  const last = pts[pts.length - 1]; if (tick >= last.time) return last.value;
+  const i = pts.findIndex((p) => p.time > tick), a = pts[i - 1], b = pts[i];
+  return a.hold || b.time === a.time ? a.value : a.value + (b.value - a.value) * (tick - a.time) / (b.time - a.time);
+}
+function drawLanes() {
+  const wrap = $('#lanes-wrap'); if (!S.project || !wrap.clientWidth) return;
+  const rows = lv.rows = laneRows();
+  const w = wrap.clientWidth, view = wrap.clientHeight, top = wrap.scrollTop;
+  const h = Math.max(view - 2, RULER + rows.length * LANE_H);
+  const g = sizeCanvas($('#lanes'), w, h); const m = meter(); const X = (tick) => LANE_GUT + tx(tick);
+  const now = nowTick();
+  g.fillStyle = '#100e1e'; g.fillRect(0, 0, w, h);
+  g.textBaseline = 'middle';
+  const nTracks = new Set(rows.map((r) => r.t.id)).size;
+  $('#lanes-count').textContent = rows.length ? `${rows.length} lane${rows.length > 1 ? 's' : ''} on ${nTracks} track${nTracks > 1 ? 's' : ''}` : 'No automation yet';
+  const cur = S.sel.track && track(S.sel.track), add = $('#lanes-new'), addText = cur ? `+ New lane on ${cur.name}` : '+ New lane';
+  if (add.textContent !== addText) add.textContent = addText;
+  add.disabled = !cur;
+  if (!rows.length) {
+    g.fillStyle = '#6f6b95'; g.font = '12px system-ui';
+    g.fillText('Nothing is automated in this song. Use “+ New lane”, or right-click a knob or a fader and choose “Open automation”.', LANE_GUT + 16, RULER + 28);
+  }
+  const barPx = m.bar / PPQ * S.view.ppb, every = barPx < 14 ? 8 : barPx < 28 ? 4 : barPx < 56 ? 2 : 1;
+  const firstBar = Math.max(0, Math.floor(xt(0) / m.bar)), lastBar = Math.ceil(xt(w - LANE_GUT) / m.bar);
+  rows.forEach((r, i) => {
+    const y = RULER + i * LANE_H; if (y + LANE_H < top || y > top + view) return;
+    const col = r.t.color || '#5fd4ff', pts = r.lane.points, sel = r.t.id === S.sel.track;
+    const Y = (v) => y + 7 + (1 - laneNorm(r.tg, v)) * (LANE_H - 15);
+    g.fillStyle = sel ? '#1b1836' : i % 2 ? '#131126' : '#151329'; g.fillRect(LANE_GUT, y, w, LANE_H - 1);
+    g.save(); g.beginPath(); g.rect(LANE_GUT, y, w - LANE_GUT, LANE_H - 1); g.clip();
+    for (let b = firstBar; b <= lastBar; b++) { const px = Math.round(X(b * m.bar)) + 0.5; g.strokeStyle = b % every === 0 ? '#34305f' : '#232044'; g.beginPath(); g.moveTo(px, y); g.lineTo(px, y + LANE_H); g.stroke(); }
+    g.globalAlpha = r.t.mute ? 0.45 : 1;
+    // the curve, flat before the first point and after the last
+    g.beginPath(); g.moveTo(LANE_GUT, Y(pts[0].value));
+    pts.forEach((p, k) => { g.lineTo(X(p.time), Y(p.value)); if (p.hold && pts[k + 1]) g.lineTo(X(pts[k + 1].time), Y(p.value)); });
+    g.lineTo(w, Y(pts[pts.length - 1].value));
+    g.strokeStyle = col; g.lineWidth = 1.5; g.stroke(); g.lineWidth = 1;
+    g.lineTo(w, y + LANE_H); g.lineTo(LANE_GUT, y + LANE_H); g.fillStyle = col + '1c'; g.fill();
+    g.fillStyle = col;
+    for (const p of pts) { const px = X(p.time); if (px < LANE_GUT - 4 || px > w + 4) continue; if (p.hold) g.fillRect(px - 2.5, Y(p.value) - 2.5, 5, 5); else { g.beginPath(); g.arc(px, Y(p.value), 2.5, 0, 7); g.fill(); } }
+    g.globalAlpha = 1; g.restore();
+    // gutter: track, control, range, and the value under the playhead
+    g.fillStyle = sel ? '#221e42' : '#181530'; g.fillRect(0, y, LANE_GUT - 1, LANE_H - 1);
+    g.fillStyle = col; g.fillRect(0, y, 5, LANE_H - 1);
+    g.save(); g.beginPath(); g.rect(0, y, LANE_GUT - 6, LANE_H); g.clip();
+    const val = `${fmt(laneValue(pts, now))}${r.tg.unit ? ' ' + r.tg.unit : ''}`;
+    g.font = '11px ui-monospace, monospace'; const vw = g.measureText(val).width;
+    g.fillStyle = '#e6e4f5'; g.fillText(val, LANE_GUT - 10 - vw, y + 15);
+    g.fillStyle = '#6f6b95'; const range = `${fmt(r.tg.min)} … ${fmt(r.tg.max)}`; const rw = g.measureText(range).width; g.fillText(range, LANE_GUT - 10 - rw, y + 32);
+    g.beginPath(); g.rect(0, y, LANE_GUT - 22 - Math.max(vw, rw), LANE_H); g.clip();
+    g.font = '600 13px system-ui'; g.fillStyle = '#e6e4f5'; g.fillText(r.t.name, 13, y + 15);
+    g.font = '11px system-ui'; g.fillStyle = '#8f8bb5'; g.fillText(`${r.tg.name} · ${pts.length} point${pts.length > 1 ? 's' : ''}`, 13, y + 32);
+    g.restore();
+    g.fillStyle = '#2e2a55'; g.fillRect(0, y + LANE_H - 1, LANE_GUT, 1);
+  });
+  // song end and loop, as on the arrangement
+  const endX = X(S.project.length); if (endX < w) { g.fillStyle = 'rgba(8,7,16,.45)'; g.fillRect(Math.max(LANE_GUT, endX), RULER, w, h); }
+  const span = (a, b, ruler, body) => { const xa = Math.max(LANE_GUT, X(a)), xb = Math.min(w, X(b)); if (xb <= xa) return; g.fillStyle = body; g.fillRect(xa, 0, xb - xa, h); g.fillStyle = ruler; g.fillRect(xa, top, xb - xa, RULER); };
+  g.fillStyle = '#2e2a55'; g.fillRect(LANE_GUT - 1, 0, 1, h);
+  // the ruler stays at the top of the view while the lanes scroll under it
+  g.fillStyle = '#181530'; g.fillRect(0, top, w, RULER);
+  if (S.transport.loop) span(S.transport.loop[0], S.transport.loop[1], 'rgba(95,212,255,.18)', 'rgba(95,212,255,.05)');
+  if (lv.drag?.moved) span(Math.min(lv.drag.t0, lv.drag.t1), Math.max(lv.drag.t0, lv.drag.t1), 'rgba(255,95,162,.35)', 'rgba(255,95,162,.07)');
+  g.font = '11px ui-monospace, monospace';
+  for (let b = firstBar; b <= lastBar; b++) {
+    const px = Math.round(X(b * m.bar)) + 0.5; if (px < LANE_GUT || b % every) continue;
+    g.strokeStyle = '#34305f'; g.beginPath(); g.moveTo(px, top); g.lineTo(px, top + RULER); g.stroke();
+    g.fillStyle = '#8f8bb5'; g.fillText(String(b + 1), px + 4, top + RULER / 2);
+  }
+  g.fillStyle = '#2e2a55'; g.fillRect(0, top + RULER - 1, w, 1);
+  const px = Math.round(X(now)) + 0.5;
+  if (px >= LANE_GUT) {
+    g.strokeStyle = '#ff5fa2'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(px, top); g.lineTo(px, h); g.stroke(); g.lineWidth = 1;
+    g.fillStyle = '#ff5fa2'; g.beginPath(); g.moveTo(px - 5, top); g.lineTo(px + 5, top); g.lineTo(px, top + 7); g.fill();
+  }
+}
+function initLanes() {
+  const cv = $('#lanes'), wrap = $('#lanes-wrap'), read = $('#lanes-read');
+  const at = (e) => {
+    const r = cv.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
+    const ruler = y - wrap.scrollTop < RULER;
+    return { x, tick: Math.max(0, xt(x - LANE_GUT)), ruler, row: (!ruler && lv.rows[Math.floor((y - RULER) / LANE_H)]) || null };
+  };
+  cv.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return; const h = at(e);
+    if (h.ruler) { if (h.x >= LANE_GUT) { e.preventDefault(); lv.drag = { t0: h.tick, t1: h.tick, x0: h.x, moved: false }; } return; }
+    if (h.row) selectTrack(h.row.t.id);
+  });
+  window.addEventListener('mousemove', (e) => {
+    const d = lv.drag;
+    if (d) { const h = at(e); d.t1 = h.tick; if (Math.abs(h.x - d.x0) > 4) d.moved = true; drawLanes(); return; }
+    if (e.target !== cv) return;
+    const h = at(e);
+    cv.style.cursor = h.ruler ? (h.x >= LANE_GUT ? 'col-resize' : 'default') : h.row ? 'pointer' : 'default';
+    read.textContent = h.row && h.x >= LANE_GUT ? `${h.row.t.name} · ${h.row.tg.name} at ${posText(h.tick)}: ${fmt(laneValue(h.row.lane.points, h.tick))} ${h.row.tg.unit}` : '';
+  });
+  window.addEventListener('mouseup', (e) => { const d = lv.drag; if (!d) return; lv.drag = null; rulerRelease(d, e.metaKey || e.altKey); });
+  cv.addEventListener('mouseleave', () => { read.textContent = ''; });
+  cv.addEventListener('dblclick', (e) => { const h = at(e); if (h.ruler) { if (h.x >= LANE_GUT) clearLoop(); } else if (h.row) openAutomation(h.row.t.id, h.row.lane.target); });
+  cv.ctx = (e) => {
+    const r = at(e).row; if (!r) return null;
+    return { title: `${r.t.name} · ${r.tg.name}`, value: `${r.lane.points.length} point${r.lane.points.length > 1 ? 's' : ''}`, target: { kind: 'automation', label: `Automation of ${r.tg.name} on ${r.t.name}`, track: r.t.id, param: r.lane.target, points: r.lane.points.length }, items: [
+      { label: 'Edit this lane', title: 'Open it in the editor (double-click does the same)', run: () => openAutomation(r.t.id, r.lane.target) },
+      { label: 'Delete automation', run: () => cmd({ cmd: 'clear_automation', track: r.t.id, target: r.lane.target }) },
+    ] };
+  };
+  // when every lane fits in the view there is nothing to scroll up or down, and the plain wheel moves through the song
+  cv.addEventListener('wheel', (e) => { const h = at(e); wheelTime(e, h.x - LANE_GUT, h.ruler || wrap.scrollHeight <= wrap.clientHeight + 1); }, { passive: false });
+  wrap.addEventListener('scroll', drawLanes);
+  // a lane that does not exist yet: the editor opens on the selected track, where the Lane list picks the control
+  $('#lanes-new').onclick = () => { if (S.sel.track) openAutomation(S.sel.track, au.target); };
 }
 
 // ---------------------------------------------------- recording and MIDI in
@@ -932,11 +1450,11 @@ function setTab(name) {
   S.tab = name;
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + name));
-  if (name === 'devices') { S.lastDevKey = ''; renderDevices(); }
-  if (name === 'history') renderHistory();
-  if (name === 'agents') renderAgents();
+  if (name === 'devices') { renderDevices(); rack.subscribe(); } else rack.hide();
+  if (name === 'mixer') mixer.render($('#tab-mixer'));
+  if (name === 'history') renderHistory();  if (name === 'agents') renderAgents();
   if (name === 'roll') drawRoll(true);
-  if (name === 'auto') { au.key = ''; renderAuto(); }
+  if (name === 'auto') setAutoView(au.view);
 }
 
 // ------------------------------------------------------------------ actions
@@ -971,6 +1489,11 @@ function actions() {
     { name: 'Render song to WAV', run: doRender },
     { name: 'Undo', hint: 'Ctrl+Z', run: () => undo(false) }, { name: 'Redo', hint: 'Ctrl+Shift+Z', run: redo },
     { name: 'Toggle loop', run: toggleLoop },
+    { name: 'Comment on the selection (sent to the webhook)', run: () => openComment(selectionTarget()) },
+    { name: 'Set the webhook address comments are sent to', run: setWebhook },
+    { name: cm.open ? 'Hide comments' : 'Show comments (what was said about the song, with links back)', run: () => setComments(!cm.open) },
+    { name: 'Show mixer (faders, sends and routing for every track)', run: () => setTab('mixer') },
+    { name: 'Show all automation (every lane of the song on one timeline)', run: () => { au.view = 'all'; setTab('auto'); } },
     { name: 'Add drum track', run: () => addTrack('drums') }, { name: 'Add audio track', run: () => addTrack('audio') }, { name: 'Add bus track', run: () => addTrack('bus') },
     { name: 'Import audio (WAV) to selected audio track', run: importAudio },
     { name: rec.on ? 'Stop recording' : 'Record microphone to selected audio track', hint: 'R', run: toggleRecord },
@@ -982,7 +1505,9 @@ function actions() {
   for (const p of synth?.presets || []) a.push({ name: `Add synth track: ${p[0].replace(/_/g, ' ')}`, run: () => addTrack('synth', p[0]) });
   const t = S.sel.track && track(S.sel.track);
   if (t) for (const d of S.registry?.devices.filter((d) => !d.instrument) || []) a.push({ name: `Add ${d.kind} to ${t.name}`, hint: 'effect', run: () => { cmd({ cmd: 'add_device', track: t.id, kind: d.kind }); setTab('devices'); } });
+  if (S.clipboard) a.push({ name: `Paste clip “${S.clipboard.clip.name}” at the playhead`, hint: 'Ctrl+V', run: () => pasteClip() });
   if (S.sel.clip) {
+    a.push({ name: 'Copy selected clip', hint: 'Ctrl+C', run: () => copyClip() }, { name: 'Cut selected clip', hint: 'Ctrl+X', run: () => copyClip(true) });
     a.push({ name: 'Duplicate selected clip', hint: 'Ctrl+D', run: duplicateClip }, { name: 'Delete selected clip', hint: 'Del', run: () => cmd({ cmd: 'remove_clip', clip: S.sel.clip }) });
     const [, c] = findClip(S.sel.clip);
     if (c) a.push({ name: 'Split selected clip at playhead', hint: 'S', run: splitClip }, { name: c.muted ? 'Unmute selected clip' : 'Mute selected clip', hint: '0', run: toggleClipMute });
@@ -991,6 +1516,30 @@ function actions() {
       { name: 'Quantize selected clip to 1/16', run: () => cmd({ cmd: 'edit_notes', clip: c.id, quantize: '1/16' }) });
   }
   return a;
+}
+// The clipboard holds a snapshot of the clip, so a cut clip can be pasted (any number of times)
+// and later edits to the source do not follow the copy.
+function copyClip(cut = false) {
+  const [t, c] = findClip(S.sel.clip || ''); if (!c) return;
+  S.clipboard = { clip: JSON.parse(JSON.stringify(c)), track: t.id };
+  if (cut) cmd({ cmd: 'remove_clip', clip: c.id });
+  else toast(`Copied <b>${esc(c.name)}</b>. Ctrl+V pastes it at the playhead, on the selected track.`, '', 2500);
+}
+const pasteKind = () => S.clipboard && (S.clipboard.clip.audio ? 'audio' : 'instrument');
+// Without arguments: at the playhead, on the selected track if it can hold the clip, else on the track it came from.
+async function pasteClip(at = null, trackId = null) {
+  const cb = S.clipboard;
+  if (!cb) { toast('Nothing to paste: copy or cut a clip first (Ctrl+C, Ctrl+X).'); return; }
+  const kind = pasteKind();
+  const t = (trackId ? [trackId] : [S.sel.track, cb.track]).map((id) => id && track(id)).find((t) => t && t.kind === kind);
+  if (!t) { toast(`This is ${kind === 'audio' ? 'an audio' : 'a note'} clip: select ${kind === 'audio' ? 'an audio' : 'an instrument'} track to paste it on.`); return; }
+  const start = at ?? (S.transport.playing ? snapTick(nowTick()) : Math.max(0, Math.round(nowTick())));
+  const r = await cmd({ cmd: 'paste_clip', track: t.id, start: start / PPQ, data: cb.clip });
+  if (!r) return;
+  S.sel.clip = r[0].clip; S.sel.track = t.id; S.lastHeadKey = ''; S.roll.notes = null;
+  // the playhead moves to the end of the pasted clip, so pasting again continues from there
+  if (at === null && !S.transport.playing) await seek(start + cb.clip.length);
+  renderAll();
 }
 function duplicateClip() { const [, c] = findClip(S.sel.clip || ''); if (c) cmd({ cmd: 'duplicate_clip', clip: c.id, start: (c.start + c.length) / PPQ }).then((r) => { if (r) { S.sel.clip = r[0].clip; S.roll.notes = null; renderAll(); } }); }
 
@@ -1027,11 +1576,13 @@ function frame() {
     $('#pos').textContent = posText(nowTick());
     if (S.transport.playing) {
       // follow the playhead
-      const x = tx(nowTick()); if (x > tl.w - 40 || x < 0) { S.view.scrollX = Math.max(0, nowTick() / PPQ * S.view.ppb - 60); }
+      const x = tx(nowTick()); const off = x > tl.w - 40 || x < 0;
+      // after a manual scroll the view stays put; following resumes once the playhead is in view again
+      if (!off) S.view.free = false; else if (!S.view.free) S.view.scrollX = Math.max(0, nowTick() / PPQ * S.view.ppb - 60);
       drawTimeline(); if (S.tab === 'roll' && S.sel.clip && !S.roll.drag) drawRoll(false);
-      if (S.tab === 'auto' && !au.drag) drawAuto();
     }
     drawMeters();
+    if (S.tab === 'devices') rack.frame();
   }
   requestAnimationFrame(frame);
 }
@@ -1039,19 +1590,22 @@ async function boot() {
   const url = new URL(location.href); const qt = url.searchParams.get('token');
   if (qt) { localStorage.setItem('daw-token', qt); url.searchParams.delete('token'); history.replaceState(null, '', url.pathname + url.search); }
   S.token = localStorage.getItem('daw-token') || '';
+  rack.init({ S, cmd, api, esc, sizeCanvas, audition, toast, send: wsSend, autoItems, noAuto });
+  mixer.init({ S, cmd, esc, select: selectTrack, addTrack });
   if (!S.token) { showLogin(''); return; }
   try { S.registry = await api('/api/devices'); await fetchProject(); } catch (e) { if (e.message !== 'not authorised') toast(esc(e.message), 'err', 0); return; }
   S.view.ppb = Math.max(6, Math.min(40, ($('#timeline-wrap').clientWidth - 30) / (songEnd() / PPQ)));
-  initTimeline(); initRoll(); initRollRuler(); connect(); updateTransportUi(); renderAll(); requestAnimationFrame(frame);
+  initTimeline(); initRoll(); initRollRuler(); initComments(); connect(); updateTransportUi(); setTab(S.tab); renderAll(); requestAnimationFrame(frame);
 
   $('#play').onclick = () => (S.transport.playing ? stop() : play());
   $('#stop').onclick = stop; $('#loop').onclick = () => toggleLoop().catch((e) => toast(esc(e.message), 'err'));
   $('#undo').onclick = () => undo(false); $('#redo').onclick = redo; $('#render').onclick = doRender;
   $('#audio').onclick = () => (S.audio ? audioOff() : audioOn()); $('#palette-btn').onclick = openPalette;
-  $('#rec').onclick = toggleRecord; initAuto();
+  $('#rec').onclick = toggleRecord; initAuto(); initLanes(); initMenu();
   $('#tempo').onchange = (e) => cmd({ cmd: 'set_project', tempo: +e.target.value });
   $('#bars').onchange = (e) => cmd({ cmd: 'set_project', length: `${Math.max(1, Math.round(+e.target.value))}b` });
-  document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+  // the Automation tab always opens on the overview of every lane
+  document.querySelectorAll('#tabs button').forEach((b) => (b.onclick = () => { if (b.dataset.tab === 'auto') au.view = 'all'; setTab(b.dataset.tab); }));
   document.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => addTrack(b.dataset.add)));
   window.addEventListener('keydown', (e) => {
     const typing = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName) && document.activeElement.type !== 'range';
@@ -1061,9 +1615,16 @@ async function boot() {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(false); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateClip(); }
+    // clips: copy, cut, paste. Text selected on the page keeps the browser's own copy.
+    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && ['c', 'x'].includes(e.key.toLowerCase()) && S.sel.clip && !String(getSelection())) { e.preventDefault(); copyClip(e.key.toLowerCase() === 'x'); }
+    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'v' && S.clipboard) { e.preventDefault(); pasteClip(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && $('#tab-roll').classList.contains('active') && rollState()) { e.preventDefault(); S.roll.sel = new Set(rollState().notes.map(nkey)); drawRoll(false); }
+    else if (e.key === 'Escape' && S.tab === 'auto' && au.view === 'edit') setAutoView('all');
+    else if (e.key === 'Escape' && S.roll.sel.size) { S.roll.sel.clear(); drawRoll(false); }
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.roll.sel.size && S.roll.notes?.some((n) => S.roll.sel.has(nkey(n)))) { e.preventDefault(); S.roll.notes = S.roll.notes.filter((n) => !S.roll.sel.has(nkey(n))); S.roll.sel.clear(); S.roll.hover = null; commitNotes(); drawRoll(false); }
     else if ((e.key === 'Delete' || e.key === 'Backspace') && S.roll.hover && S.roll.notes?.includes(S.roll.hover)) { e.preventDefault(); S.roll.notes.splice(S.roll.notes.indexOf(S.roll.hover), 1); S.roll.hover = null; commitNotes(); drawRoll(false); }
     else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel.clip) { e.preventDefault(); cmd({ cmd: 'remove_clip', clip: S.sel.clip }); }
-    else if (e.key === 'Home') seek(0);
+    else if (e.key === 'Home') { seek(0); S.view.scrollX = 0; S.view.free = false; drawTimeline(); }
     else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && S.sel.clip) splitClip();
     else if (e.key === '0' && S.sel.clip) toggleClipMute();
     else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) toggleRecord();

@@ -5,8 +5,16 @@
 //!
 //! Scope: Linux `.clap` shared objects, 32-bit float processing, the main stereo (or mono) port
 //! pair, an optional second input port fed with the sidechain key, note events in the CLAP
-//! dialect, parameter events, latency reporting. Plugin state blobs and plugin GUIs are not
-//! supported; the project stores parameter values only.
+//! dialect, parameter events, latency reporting, saved state and the plugin's own preset files.
+//! Plugin GUIs are not supported.
+//!
+//! Patches: a plugin's presets ("patches" here, to keep them apart from the built-in devices'
+//! param presets) are found through its preset discovery factory and loaded with its
+//! preset-load extension. Loading one saves the plugin's state into the project folder
+//! (`plugin-state/<hash>.bin`, plus the param values it produced as `<hash>.json`); the device
+//! refers to that file, so a project keeps sounding the same when the patch library moves.
+//! When a device is created the state is loaded first and only the params that differ from
+//! what the plugin then reports are sent, so a patch is never flattened by stored defaults.
 //!
 //! Isolation: when a host executable is configured (`use_sandbox`, which `daw serve` and
 //! `daw render` do by default), plugin code never runs in the server process. Each plugin file
@@ -32,20 +40,28 @@ use clap_sys::ext::audio_ports::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::log::*;
 use clap_sys::ext::params::*;
+use clap_sys::ext::preset_load::*;
+use clap_sys::ext::state::*;
 use clap_sys::ext::thread_check::*;
 use clap_sys::factory::plugin_factory::*;
+use clap_sys::factory::preset_discovery::*;
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::process::*;
+use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
 
 const MAX_FRAMES: usize = 4096;
+/// Largest plugin state accepted (patches that embed wavetables run to several MB).
+const MAX_STATE: usize = 256 << 20;
+/// Folder inside a project that holds saved plugin states.
+pub const STATE_DIR: &str = "plugin-state";
 
 struct ParamMap {
     name: &'static str,
@@ -186,7 +202,13 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-unsafe fn scan_file(path: &Path) -> Result<Vec<PluginInfo>, String> {
+/// Load a plugin file and initialise its entry point, once per process.
+unsafe fn open_entry(path: &Path) -> Result<&'static clap_plugin_entry, String> {
+    static OPEN: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, e)) = open.iter().find(|(p, _)| p == path) {
+        return Ok(&*(*e as *const clap_plugin_entry));
+    }
     let lib = libloading::Library::new(path).map_err(|e| e.to_string())?;
     // The library stays loaded for the life of the process: plugin code and descriptors live in it.
     let lib: &'static libloading::Library = Box::leak(Box::new(lib));
@@ -194,11 +216,16 @@ unsafe fn scan_file(path: &Path) -> Result<Vec<PluginInfo>, String> {
     if entry.is_null() {
         return Err("null clap_entry".into());
     }
-    let entry = &*entry;
     let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-    if !(entry.init.ok_or("no init")?)(cpath.as_ptr()) {
+    if !((*entry).init.ok_or("no init")?)(cpath.as_ptr()) {
         return Err("entry init failed".into());
     }
+    open.push((path.to_path_buf(), entry as usize));
+    Ok(&*entry)
+}
+
+unsafe fn scan_file(path: &Path) -> Result<Vec<PluginInfo>, String> {
+    let entry = open_entry(path)?;
     let factory = (entry.get_factory.ok_or("no get_factory")?)(CLAP_PLUGIN_FACTORY_ID.as_ptr()) as *const clap_plugin_factory;
     if factory.is_null() {
         return Err("no plugin factory".into());
@@ -300,7 +327,17 @@ unsafe fn read_params(raw: &Raw) -> (Vec<ParamSpec>, Vec<ParamMap>) {
             }
         }
         let desc = leak(if module.is_empty() { label.clone() } else { format!("{label} ({module})") });
-        specs.push(ParamSpec { name, min: info.min_value, max: info.max_value, default: info.default_value.clamp(info.min_value, info.max_value), unit: "", options, desc });
+        // The default is the value the plugin starts with, not the one it declares: some
+        // plugins (Surge XT) declare 0 for every param, and a new device filled with declared
+        // defaults would then silence them.
+        let mut default = info.default_value;
+        if let Some(get_value) = (*ext).get_value {
+            let mut v = 0.0;
+            if get_value(raw.plugin, info.id, &mut v) && v.is_finite() {
+                default = v;
+            }
+        }
+        specs.push(ParamSpec { name, min: info.min_value, max: info.max_value, default: default.clamp(info.min_value, info.max_value), unit: "", options, desc });
         maps.push(ParamMap { name, id: info.id });
     }
     (specs, maps)
@@ -332,7 +369,39 @@ unsafe extern "C" fn host_get_extension(_h: *const clap_host, id: *const c_char)
     if id == CLAP_EXT_LATENCY {
         return &HOST_LATENCY as *const _ as *const c_void;
     }
+    if id == CLAP_EXT_PRESET_LOAD || id == CLAP_EXT_PRESET_LOAD_COMPAT {
+        return &HOST_PRESET_LOAD as *const _ as *const c_void;
+    }
     ptr::null()
+}
+
+unsafe extern "C" fn host_preset_error(_h: *const clap_host, _kind: clap_preset_discovery_location_kind, location: *const c_char, _key: *const c_char, _os_error: i32, msg: *const c_char) {
+    eprintln!("clap plugin: cannot load {}: {}", cstr(location), cstr(msg));
+}
+unsafe extern "C" fn host_preset_loaded(_h: *const clap_host, _kind: clap_preset_discovery_location_kind, _location: *const c_char, _key: *const c_char) {}
+static HOST_PRESET_LOAD: clap_host_preset_load = clap_host_preset_load { on_error: Some(host_preset_error), loaded: Some(host_preset_loaded) };
+
+struct ReadCursor {
+    data: *const u8,
+    len: usize,
+    pos: usize,
+}
+
+unsafe extern "C" fn stream_read(s: *const clap_istream, buf: *mut c_void, size: u64) -> i64 {
+    let c = &mut *((*s).ctx as *mut ReadCursor);
+    let n = (c.len - c.pos).min(size as usize);
+    ptr::copy_nonoverlapping(c.data.add(c.pos), buf as *mut u8, n);
+    c.pos += n;
+    n as i64
+}
+
+unsafe extern "C" fn stream_write(s: *const clap_ostream, buf: *const c_void, size: u64) -> i64 {
+    let v = &mut *((*s).ctx as *mut Vec<u8>);
+    if v.len() as u64 + size > MAX_STATE as u64 {
+        return -1;
+    }
+    v.extend_from_slice(std::slice::from_raw_parts(buf as *const u8, size as usize));
+    size as i64
 }
 
 unsafe extern "C" fn host_noop(_h: *const clap_host) {}
@@ -409,7 +478,10 @@ impl Drop for Raw {
             let p = self.plugin;
             if self.processing {
                 if let Some(f) = (*p).stop_processing {
+                    // stop_processing belongs to the audio thread
+                    IN_PROCESS.with(|c| c.set(true));
                     f(p);
+                    IN_PROCESS.with(|c| c.set(false));
                 }
             }
             if self.active {
@@ -462,9 +534,11 @@ impl Port {
 pub struct ClapInstance {
     raw: Raw,
     info: &'static PluginInfo,
-    /// Last value sent for each entry of `info.params`.
+    /// The plugin's value for each entry of `info.params`: read from it at creation and after
+    /// a state or patch load, then the last value sent. Only changes are sent.
     sent: Vec<f64>,
     index: HashMap<&'static str, usize>,
+    ids: HashMap<u32, usize>,
     events: Vec<Ev>,
     ins: Vec<Port>,
     outs: Vec<Port>,
@@ -520,8 +594,95 @@ impl ClapInstance {
             let lat = raw.ext(CLAP_EXT_LATENCY) as *const clap_plugin_latency;
             let latency = if lat.is_null() { 0 } else { (*lat).get.map(|f| f(raw.plugin) as usize).unwrap_or(0) };
             let index = info.params.iter().enumerate().map(|(i, p)| (p.name, i)).collect();
-            Ok(ClapInstance { raw, info, sent: vec![f64::NAN; info.params.len()], index, events: Vec::with_capacity(256), ins, outs, latency, held: [false; 128], tempo: 120.0, steady: 0, failed: false })
+            let ids = info.params.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+            let mut inst = ClapInstance { raw, info, sent: vec![], index, ids, events: Vec::with_capacity(256), ins, outs, latency, held: [false; 128], tempo: 120.0, steady: 0, failed: false };
+            inst.sent = inst.read_values();
+            Ok(inst)
         }
+    }
+
+    /// What the plugin reports for each entry of `info.params` (NaN where it will not say).
+    fn read_values(&self) -> Vec<f64> {
+        let get = if self.raw.params.is_null() { None } else { unsafe { (*self.raw.params).get_value } };
+        self.info
+            .params
+            .iter()
+            .map(|p| {
+                let mut v = 0.0;
+                match get {
+                    Some(g) if unsafe { g(self.raw.plugin, p.id, &mut v) } => v,
+                    _ => f64::NAN,
+                }
+            })
+            .collect()
+    }
+
+    /// Restore a state saved by `save_state`. Param values are re-read afterwards, so the
+    /// params sent next are only the ones that differ from the restored state.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        unsafe {
+            let ext = self.raw.ext(CLAP_EXT_STATE) as *const clap_plugin_state;
+            let load = if ext.is_null() { None } else { (*ext).load };
+            let load = load.ok_or_else(|| format!("{} cannot restore a saved state", self.info.kind))?;
+            let mut cur = ReadCursor { data: bytes.as_ptr(), len: bytes.len(), pos: 0 };
+            let stream = clap_istream { ctx: &mut cur as *mut ReadCursor as *mut c_void, read: Some(stream_read) };
+            if !load(self.raw.plugin, &stream) {
+                return Err(format!("{} rejected the saved state", self.info.kind));
+            }
+        }
+        self.sent = self.read_values();
+        Ok(())
+    }
+
+    pub fn save_state(&self) -> Result<Vec<u8>, String> {
+        unsafe {
+            let ext = self.raw.ext(CLAP_EXT_STATE) as *const clap_plugin_state;
+            let save = if ext.is_null() { None } else { (*ext).save };
+            let save = save.ok_or_else(|| format!("{} cannot save its state", self.info.kind))?;
+            let mut out: Vec<u8> = Vec::new();
+            let stream = clap_ostream { ctx: &mut out as *mut Vec<u8> as *mut c_void, write: Some(stream_write) };
+            if !save(self.raw.plugin, &stream) {
+                return Err(format!("{} failed to save its state", self.info.kind));
+            }
+            Ok(out)
+        }
+    }
+
+    /// Have the plugin load one of its own preset files.
+    pub fn load_preset_file(&mut self, file: &Path) -> Result<(), String> {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe {
+            let mut ext = self.raw.ext(CLAP_EXT_PRESET_LOAD) as *const clap_plugin_preset_load;
+            if ext.is_null() {
+                ext = self.raw.ext(CLAP_EXT_PRESET_LOAD_COMPAT) as *const clap_plugin_preset_load;
+            }
+            let from = if ext.is_null() { None } else { (*ext).from_location };
+            let from = from.ok_or_else(|| format!("{} cannot load preset files (it has no clap.preset-load extension)", self.info.kind))?;
+            let location = CString::new(file.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            if !from(self.raw.plugin, CLAP_PRESET_DISCOVERY_LOCATION_FILE, location.as_ptr(), ptr::null()) {
+                return Err(format!("{} could not load {}", self.info.kind, file.display()));
+            }
+        }
+        self.sent = self.read_values();
+        Ok(())
+    }
+
+    /// Current value of every param, by name.
+    pub fn param_values(&self) -> BTreeMap<String, f64> {
+        let spec = self.info.spec;
+        self.info.params.iter().zip(self.read_values()).zip(&spec.params).filter(|((_, v), _)| v.is_finite()).map(|((p, v), s)| (p.name.to_string(), v.clamp(s.min, s.max))).collect()
+    }
+
+    /// A param change addressed by CLAP id (from the sandbox parent); dropped when the plugin
+    /// already has that value.
+    fn push_param_by_id(&mut self, id: u32, v: f64) {
+        if let Some(&i) = self.ids.get(&id) {
+            if self.sent[i] == v {
+                return;
+            }
+            self.sent[i] = v;
+        }
+        self.push_param_id(id, v);
     }
 
     fn push_note(&mut self, ty: clap_event_type, key: u8, velocity: f64) {
@@ -674,11 +835,23 @@ impl Instrument for ClapInstance {
     fn latency(&self) -> usize {
         self.latency
     }
+
+    fn set_state(&mut self, state: &[u8]) {
+        if let Err(e) = self.load_state(state) {
+            eprintln!("clap: {e}");
+        }
+    }
 }
 
 impl Effect for ClapInstance {
     fn set_param(&mut self, name: &str, v: f64) {
         self.push_param(name, v);
+    }
+
+    fn set_state(&mut self, state: &[u8]) {
+        if let Err(e) = self.load_state(state) {
+            eprintln!("clap: {e}");
+        }
     }
 
     fn process(&mut self, buf: &mut [Frame], ctx: &FxCtx) {
@@ -769,6 +942,7 @@ use std::time::{Duration, Instant};
 const SCAN_MARK: &str = "DAW-PLUGIN-SCAN:";
 const OP_PROCESS: u8 = 1;
 const OP_RESET: u8 = 2;
+const OP_STATE: u8 = 3;
 const EV_NOTE_ON: u8 = 0;
 const EV_NOTE_OFF: u8 = 1;
 const EV_PARAM: u8 = 2;
@@ -912,6 +1086,22 @@ pub fn child_host(file: &Path, kind: &str, sr: f64, socket: &Path) -> Result<(),
                 inst.do_reset();
                 stream.write_all(&[1]).map_err(io)?;
             }
+            OP_STATE => {
+                let n = read_u32(&mut stream).map_err(io)? as usize;
+                if n > MAX_STATE {
+                    return Err("state too large".into());
+                }
+                let mut bytes = vec![0u8; n];
+                stream.read_exact(&mut bytes).map_err(io)?;
+                let ok = match inst.load_state(&bytes) {
+                    Ok(()) => 1,
+                    Err(e) => {
+                        eprintln!("clap: {e}");
+                        0
+                    }
+                };
+                stream.write_all(&[ok]).map_err(io)?;
+            }
             OP_PROCESS => {
                 let n = read_u32(&mut stream).map_err(io)? as usize;
                 let n_events = read_u32(&mut stream).map_err(io)?;
@@ -924,7 +1114,7 @@ pub fn child_host(file: &Path, kind: &str, sr: f64, socket: &Path) -> Result<(),
                     match ty[0] {
                         EV_NOTE_ON => Instrument::note_on(&mut inst, a as u8, v as u8),
                         EV_NOTE_OFF => Instrument::note_off(&mut inst, a as u8),
-                        EV_PARAM => inst.push_param_id(a, v),
+                        EV_PARAM => inst.push_param_by_id(a, v),
                         EV_ALL_OFF => Instrument::all_off(&mut inst),
                         EV_TEMPO => tempo = v,
                         _ => {}
@@ -971,6 +1161,8 @@ pub struct SandboxInstance {
     link: Option<Link>,
     /// Current value of each param (NaN = never set), replayed when the plugin is restarted.
     values: Vec<f64>,
+    /// Saved state to restore, replayed (before the params) when the plugin is restarted.
+    state: Option<Vec<u8>>,
     index: HashMap<&'static str, usize>,
     events: Vec<(u8, u32, f64)>,
     latency: usize,
@@ -1040,7 +1232,7 @@ fn spawn_link(exe: &Path, info: &PluginInfo, sr: f64) -> Result<(Link, usize), S
 impl SandboxInstance {
     fn new(exe: &Path, info: &'static PluginInfo, sr: f64) -> SandboxInstance {
         let index = info.params.iter().enumerate().map(|(i, p)| (p.name, i)).collect();
-        let mut s = SandboxInstance { exe: exe.to_path_buf(), info, sr, link: None, values: vec![f64::NAN; info.params.len()], index, events: Vec::with_capacity(256), latency: 0, tempo: 120.0, restarts: 0, msg: Vec::new(), resp: Vec::new() };
+        let mut s = SandboxInstance { exe: exe.to_path_buf(), info, sr, link: None, values: vec![f64::NAN; info.params.len()], state: None, index, events: Vec::with_capacity(256), latency: 0, tempo: 120.0, restarts: 0, msg: Vec::new(), resp: Vec::new() };
         s.start();
         s
     }
@@ -1050,7 +1242,8 @@ impl SandboxInstance {
             Ok((link, latency)) => {
                 self.link = Some(link);
                 self.latency = latency;
-                // bring a fresh process up to the current parameter state
+                // bring a fresh process up to the current state: saved state first, then params
+                self.send_state();
                 self.events.retain(|e| e.0 != EV_PARAM);
                 for (i, v) in self.values.iter().enumerate() {
                     if !v.is_nan() {
@@ -1060,6 +1253,22 @@ impl SandboxInstance {
             }
             Err(e) => eprintln!("clap: {}: {e}", self.info.kind),
         }
+    }
+
+    fn send_state(&mut self) {
+        let (Some(link), Some(state)) = (self.link.as_mut(), self.state.as_ref()) else { return };
+        let mut head = vec![OP_STATE];
+        head.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        let mut r = [0u8; 1];
+        let ok = link.stream.write_all(&head).is_ok() && link.stream.write_all(state).is_ok() && link.stream.read_exact(&mut r).is_ok();
+        if !ok {
+            self.fail("crashed while restoring its state");
+        }
+    }
+
+    fn store_state(&mut self, state: &[u8]) {
+        self.state = Some(state.to_vec());
+        self.send_state();
     }
 
     fn fail(&mut self, why: &str) {
@@ -1178,11 +1387,17 @@ impl Instrument for SandboxInstance {
     fn latency(&self) -> usize {
         self.latency
     }
+    fn set_state(&mut self, state: &[u8]) {
+        self.store_state(state);
+    }
 }
 
 impl Effect for SandboxInstance {
     fn set_param(&mut self, name: &str, v: f64) {
         self.set(name, v);
+    }
+    fn set_state(&mut self, state: &[u8]) {
+        self.store_state(state);
     }
     fn process(&mut self, buf: &mut [Frame], ctx: &FxCtx) {
         self.tempo = ctx.tempo;
@@ -1204,4 +1419,331 @@ impl Effect for SandboxInstance {
     fn reset(&mut self) {
         self.do_reset();
     }
+}
+
+// ------------------------------------------------------------------- patches
+
+/// One of a plugin's own presets, as found on disk.
+pub struct Preset {
+    /// Path below its library folder, without the file extension: "Basses/Attack Bass".
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// What a patch leaves behind once the plugin has loaded it.
+pub struct Patch {
+    pub state: Vec<u8>,
+    pub params: BTreeMap<String, f64>,
+}
+
+/// Where a plugin file says its presets live.
+#[derive(Serialize, Deserialize, Default)]
+struct Discovered {
+    /// File extensions without the dot, lower case; empty means every file.
+    extensions: Vec<String>,
+    locations: Vec<String>,
+}
+
+const PRESETS_MARK: &str = "DAW-PLUGIN-PRESETS:";
+const MAX_PRESETS: usize = 100_000;
+
+unsafe extern "C" fn idx_filetype(i: *const clap_preset_discovery_indexer, ft: *const clap_preset_discovery_filetype) -> bool {
+    let found = &mut *((*i).indexer_data as *mut Discovered);
+    if !ft.is_null() {
+        found.extensions.push(cstr((*ft).file_extension).trim_start_matches('.').to_ascii_lowercase());
+    }
+    true
+}
+unsafe extern "C" fn idx_location(i: *const clap_preset_discovery_indexer, loc: *const clap_preset_discovery_location) -> bool {
+    let found = &mut *((*i).indexer_data as *mut Discovered);
+    if !loc.is_null() && (*loc).kind == CLAP_PRESET_DISCOVERY_LOCATION_FILE && !(*loc).location.is_null() {
+        found.locations.push(cstr((*loc).location));
+    }
+    true
+}
+unsafe extern "C" fn idx_soundpack(_i: *const clap_preset_discovery_indexer, _s: *const clap_preset_discovery_soundpack) -> bool {
+    true
+}
+unsafe extern "C" fn idx_extension(_i: *const clap_preset_discovery_indexer, _id: *const c_char) -> *const c_void {
+    ptr::null()
+}
+
+/// Ask a plugin file's preset discovery providers where its presets live. A file without the
+/// factory simply has none.
+unsafe fn discover(path: &Path) -> Result<Discovered, String> {
+    let entry = open_entry(path)?;
+    let get = entry.get_factory.ok_or("no get_factory")?;
+    let mut factory = get(CLAP_PRESET_DISCOVERY_FACTORY_ID.as_ptr()) as *const clap_preset_discovery_factory;
+    if factory.is_null() {
+        factory = get(CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT.as_ptr()) as *const clap_preset_discovery_factory;
+    }
+    if factory.is_null() {
+        return Ok(Discovered::default());
+    }
+    let (Some(count), Some(get_desc), Some(create)) = ((*factory).count, (*factory).get_descriptor, (*factory).create) else { return Ok(Discovered::default()) };
+    let found = Box::into_raw(Box::new(Discovered::default()));
+    let indexer = clap_preset_discovery_indexer {
+        clap_version: CLAP_VERSION,
+        name: c"Web DAW".as_ptr(),
+        vendor: c"Web DAW".as_ptr(),
+        url: c"".as_ptr(),
+        version: c"0.1.0".as_ptr(),
+        indexer_data: found as *mut c_void,
+        declare_filetype: Some(idx_filetype),
+        declare_location: Some(idx_location),
+        declare_soundpack: Some(idx_soundpack),
+        get_extension: Some(idx_extension),
+    };
+    for i in 0..count(factory) {
+        let desc = get_desc(factory, i);
+        if desc.is_null() || (*desc).id.is_null() {
+            continue;
+        }
+        let provider = create(factory, &indexer, (*desc).id);
+        if provider.is_null() {
+            continue;
+        }
+        if let Some(init) = (*provider).init {
+            init(provider);
+        }
+        if let Some(destroy) = (*provider).destroy {
+            destroy(provider);
+        }
+    }
+    Ok(*Box::from_raw(found))
+}
+
+/// `daw plugin-presets <file>`: print where the file's presets live as a JSON line.
+pub fn child_presets(file: &Path) -> Result<(), String> {
+    let found = unsafe { discover(file)? };
+    println!("\n{PRESETS_MARK}{}", serde_json::to_string(&found).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn discover_for(info: &PluginInfo) -> Result<Discovered, String> {
+    let Some(exe) = HOST_EXE.get() else { return unsafe { discover(&info.path) } };
+    let out = child_command(exe).arg("plugin-presets").arg(&info.path).stderr(Stdio::inherit()).output().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().rev().find_map(|l| l.strip_prefix(PRESETS_MARK)).ok_or_else(|| format!("the preset scan failed ({})", out.status))?;
+    serde_json::from_str(line).map_err(|e| e.to_string())
+}
+
+fn crawl(root: &Path, dir: &Path, depth: usize, exts: &[String], out: &mut Vec<Preset>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if out.len() >= MAX_PRESETS {
+            return;
+        }
+        if p.is_dir() {
+            if depth < 8 {
+                crawl(root, &p, depth + 1, exts, out);
+            }
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if exts.is_empty() || exts.iter().any(|e| e.is_empty() || *e == ext) {
+            let rel = p.strip_prefix(root).unwrap_or(&p).with_extension("");
+            out.push(Preset { name: rel.to_string_lossy().into_owned(), path: p });
+        }
+    }
+}
+
+/// The patches of a plugin: every preset file in the folders its discovery provider declares
+/// (factory library first). Scanned once per plugin file; empty for plugins that declare none.
+pub fn presets(kind: &str) -> std::sync::Arc<Vec<Preset>> {
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Vec<(PathBuf, Arc<Vec<Preset>>)>> = Mutex::new(Vec::new());
+    let Some(info) = find(kind) else { return Arc::new(vec![]) };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, list)) = cache.iter().find(|(p, _)| *p == info.path) {
+        return list.clone();
+    }
+    let found = discover_for(info).unwrap_or_else(|e| {
+        eprintln!("clap: {kind}: {e}");
+        Discovered::default()
+    });
+    let mut list = Vec::new();
+    for loc in &found.locations {
+        let root = Path::new(loc);
+        if root.is_dir() {
+            crawl(root, root, 0, &found.extensions, &mut list);
+        } else if root.is_file() {
+            list.push(Preset { name: root.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), path: root.to_path_buf() });
+        }
+    }
+    // the same name in a later folder (a user copy of a factory patch) is hidden by the first
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|p| seen.insert(p.name.to_ascii_lowercase()));
+    let list = Arc::new(list);
+    cache.push((info.path.clone(), list.clone()));
+    list
+}
+
+/// Patches whose name contains every word of `query` (case-insensitive).
+pub fn search_presets(kind: &str, query: &str) -> Vec<String> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+    presets(kind).iter().filter(|p| { let n = p.name.to_ascii_lowercase(); words.iter().all(|w| n.contains(w)) }).map(|p| p.name.clone()).collect()
+}
+
+/// Resolve what a user wrote for "patch" to a display name and a file: a patch name
+/// ("Basses/Attack Bass"), just its last part when that is unambiguous ("Attack Bass"), or a
+/// path to a preset file (absolute, or relative to the project folder).
+pub fn find_preset(kind: &str, name: &str, project_dir: &Path) -> Result<(String, PathBuf), String> {
+    let list = presets(kind);
+    let want = name.trim().to_ascii_lowercase();
+    if let Some(p) = list.iter().find(|p| p.name.to_ascii_lowercase() == want) {
+        return Ok((p.name.clone(), p.path.clone()));
+    }
+    let tails: Vec<&Preset> = list.iter().filter(|p| p.name.rsplit('/').next().map(|t| t.to_ascii_lowercase() == want).unwrap_or(false)).collect();
+    match tails.len() {
+        1 => return Ok((tails[0].name.clone(), tails[0].path.clone())),
+        0 => {}
+        _ => return Err(format!("{} patches are called \"{name}\": {}. Give the full name.", tails.len(), tails.iter().take(12).map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+    let as_path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { project_dir.join(name) };
+    if as_path.is_file() {
+        let label = as_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string());
+        return Ok((label, as_path));
+    }
+    if list.is_empty() {
+        return Err(format!("{kind} has no patch library on this machine and \"{name}\" is not a preset file. Pass a path to one of the plugin's preset files."));
+    }
+    let near = search_presets(kind, name);
+    let hint = if near.is_empty() { String::new() } else { format!(" Close matches: {}.", near.iter().take(12).map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) };
+    Err(format!("{kind} has no patch \"{name}\".{hint} describe \"patches:{kind} <words>\" searches its {} patches.", list.len()))
+}
+
+fn patch_from(inst: &mut ClapInstance, file: &Path) -> Result<Patch, String> {
+    inst.load_preset_file(file)?;
+    let state = inst.save_state()?;
+    Ok(Patch { state, params: inst.param_values() })
+}
+
+#[derive(Serialize, Deserialize)]
+struct PatchReply {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    params: BTreeMap<String, f64>,
+}
+
+/// `daw plugin-preset <file> <kind> <preset file> <out>`: load a preset in this process, write
+/// the plugin's state to `<out>` and the outcome (param values or an error) to `<out>.json`.
+pub fn child_preset(file: &Path, kind: &str, preset: &Path, out: &Path) -> Result<(), String> {
+    let result = unsafe { scan_file(file) }.and_then(|list| {
+        let list: &'static Vec<PluginInfo> = Box::leak(Box::new(list));
+        let info = list.iter().find(|p| p.kind == kind).ok_or_else(|| format!("{kind} is not in {}", file.display()))?;
+        let mut inst = ClapInstance::from_info(info, 48000.0)?;
+        patch_from(&mut inst, preset)
+    });
+    let reply = match result {
+        Ok(patch) => {
+            std::fs::write(out, &patch.state).map_err(|e| e.to_string())?;
+            PatchReply { error: None, params: patch.params }
+        }
+        Err(e) => PatchReply { error: Some(e), params: BTreeMap::new() },
+    };
+    let mut json = out.as_os_str().to_owned();
+    json.push(".json");
+    std::fs::write(PathBuf::from(json), serde_json::to_vec(&reply).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+/// Have a plugin load one of its preset files and report the state and param values that
+/// result. Runs in a child process when the sandbox is on.
+pub fn load_preset(kind: &str, file: &Path) -> Result<Patch, String> {
+    let info = find(kind).ok_or_else(|| format!("CLAP plugin {kind} is not installed"))?;
+    let Some(exe) = HOST_EXE.get() else {
+        let mut inst = ClapInstance::new(kind, 48000.0)?;
+        return patch_from(&mut inst, file);
+    };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("daw-patch-{}-{n}.bin", std::process::id()));
+    let mut json = out.as_os_str().to_owned();
+    json.push(".json");
+    let json = PathBuf::from(json);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&json);
+    let mut child = child_command(exe).arg("plugin-preset").arg(&info.path).arg(kind).arg(file).arg(&out).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("cannot start the plugin host {}: {e}", exe.display()))?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if started.elapsed() > Duration::from_secs(60) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{kind} did not finish loading {} within 60 s", file.display()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(3)),
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let reply = std::fs::read(&json).ok().and_then(|b| serde_json::from_slice::<PatchReply>(&b).ok());
+    let state = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&json);
+    let status = status?;
+    match reply {
+        Some(PatchReply { error: Some(e), .. }) => Err(e),
+        Some(PatchReply { error: None, params }) => Ok(Patch { state: state.map_err(|e| format!("the plugin host left no state: {e}"))?, params }),
+        None => Err(format!("{kind} crashed while loading {} ({status})", file.display())),
+    }
+}
+
+fn content_hash(bytes: &[u8]) -> String {
+    // two FNV-1a passes with different offsets: a file name, not a security boundary
+    let mut a: u64 = 0xcbf29ce484222325;
+    let mut b: u64 = 0x84222325cbf29ce4;
+    for &x in bytes {
+        a = (a ^ x as u64).wrapping_mul(0x100000001b3);
+        b = (b ^ x as u64).wrapping_mul(0x100000001b3).rotate_left(5);
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+type Baseline = std::sync::Arc<BTreeMap<String, f64>>;
+
+fn baselines() -> &'static std::sync::Mutex<HashMap<String, Baseline>> {
+    static B: OnceLock<std::sync::Mutex<HashMap<String, Baseline>>> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+/// The param values a saved state produces, so summaries can show what was changed since the
+/// patch was loaded. Known for states loaded in this process or recalled with `recall_patch`.
+pub fn patch_baseline(state: &str) -> Option<Baseline> {
+    baselines().lock().unwrap_or_else(|e| e.into_inner()).get(state).cloned()
+}
+
+/// Read the param values stored beside a state file (`<state>.json` without the `.bin`).
+pub fn recall_patch(project_dir: &Path, state: &str) {
+    if patch_baseline(state).is_some() {
+        return;
+    }
+    let file = project_dir.join(state).with_extension("json");
+    if let Some(params) = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<BTreeMap<String, f64>>(&b).ok()) {
+        baselines().lock().unwrap_or_else(|e| e.into_inner()).insert(state.to_string(), std::sync::Arc::new(params));
+    }
+}
+
+/// Load the patch `name` for a device of `kind` and save what it produces into the project
+/// folder. Returns `{"state": <project-relative file>, "name": <patch name>, "params": {...}}`,
+/// which the device commands accept as "__patch".
+pub fn prepare_patch(project_dir: &Path, kind: &str, name: &str) -> Result<serde_json::Value, String> {
+    if !kind.starts_with("clap:") {
+        return Err(format!("\"patch\" loads a CLAP plugin's own preset; {kind} is a built-in device, use \"preset\""));
+    }
+    let (label, file) = find_preset(kind, name, project_dir)?;
+    let patch = load_preset(kind, &file)?;
+    let rel = format!("{STATE_DIR}/{}.bin", content_hash(&patch.state));
+    let full = project_dir.join(&rel);
+    let io = |e: std::io::Error| format!("cannot save the patch state in {}: {e}", project_dir.display());
+    std::fs::create_dir_all(project_dir.join(STATE_DIR)).map_err(io)?;
+    if !full.exists() {
+        std::fs::write(&full, &patch.state).map_err(io)?;
+    }
+    std::fs::write(full.with_extension("json"), serde_json::to_vec(&patch.params).map_err(|e| e.to_string())?).map_err(io)?;
+    baselines().lock().unwrap_or_else(|e| e.into_inner()).insert(rel.clone(), std::sync::Arc::new(patch.params.clone()));
+    Ok(serde_json::json!({ "state": rel, "name": label, "params": patch.params }))
 }

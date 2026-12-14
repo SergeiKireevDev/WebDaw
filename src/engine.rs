@@ -23,16 +23,136 @@ struct RtFx {
     id: String,
     kind: String,
     dev: Box<dyn Effect>,
+    state: Option<String>,
     bypass: bool,
     key: Option<usize>,
+    tap: Option<Box<Tap>>,
+}
+
+/// Samples kept per tap for the spectrum (a power of two).
+const TAP_N: usize = 8192;
+/// Log-spaced spectrum points sent to the UI, 20 Hz to 20 kHz.
+pub const TAP_BANDS: usize = 128;
+
+/// Listens to one device for the UI: levels in and out, gain reduction, stereo correlation and
+/// (when asked) the signal before and after it for a spectrum. Only the live engine has taps;
+/// they never change the audio.
+struct Tap {
+    fft: bool,
+    pre: Vec<f32>,
+    post: Vec<f32>,
+    w: usize,
+    in_peak: f64,
+    out_peak: f64,
+    gr: f64,
+    ll: f64,
+    rr: f64,
+    lr: f64,
+    fresh: bool,
+}
+
+impl Tap {
+    fn new(fft: bool) -> Box<Tap> {
+        let n = if fft { TAP_N } else { 0 };
+        Box::new(Tap { fft, pre: vec![0.0; n], post: vec![0.0; n], w: 0, in_peak: 0.0, out_peak: 0.0, gr: 0.0, ll: 0.0, rr: 0.0, lr: 0.0, fresh: false })
+    }
+
+    fn pre(&mut self, buf: &[Frame]) {
+        for (i, f) in buf.iter().enumerate() {
+            self.in_peak = self.in_peak.max(f[0].abs()).max(f[1].abs());
+            if self.fft {
+                self.pre[(self.w + i) & (TAP_N - 1)] = ((f[0] + f[1]) * 0.5) as f32;
+            }
+        }
+    }
+
+    fn post(&mut self, buf: &[Frame], gr: Option<f64>) {
+        for (i, f) in buf.iter().enumerate() {
+            self.out_peak = self.out_peak.max(f[0].abs()).max(f[1].abs());
+            self.ll += f[0] * f[0];
+            self.rr += f[1] * f[1];
+            self.lr += f[0] * f[1];
+            if self.fft {
+                self.post[(self.w + i) & (TAP_N - 1)] = ((f[0] + f[1]) * 0.5) as f32;
+            }
+        }
+        self.w = (self.w + buf.len()) & (TAP_N - 1);
+        self.gr = self.gr.max(gr.unwrap_or(0.0));
+        self.fresh = true;
+    }
+
+    /// What happened since the last call, as one JSON object; None if nothing was processed.
+    fn frame(&mut self, id: &str, sr: f64, has_pre: bool) -> Option<serde_json::Value> {
+        if !self.fresh {
+            return None;
+        }
+        let db = |x: f64| (gain_to_db(x.max(1e-6)) * 10.0).round() / 10.0;
+        let den = (self.ll * self.rr).sqrt();
+        let corr = if den > 1e-12 { (self.lr / den * 100.0).round() / 100.0 } else { 1.0 };
+        // share of the energy that is in the side (L-R) signal: 0 = mono, 0.5 = uncorrelated
+        let total = self.ll + self.rr;
+        let side = if total > 1e-12 { ((total - 2.0 * self.lr) / (2.0 * total) * 100.0).round() / 100.0 } else { 0.0 };
+        let mut v = serde_json::json!({"id": id, "out": db(self.out_peak), "gr": (self.gr * 10.0).round() / 10.0, "corr": corr, "side": side});
+        if has_pre {
+            v["in"] = serde_json::json!(db(self.in_peak));
+        }
+        if self.fft {
+            v["post"] = serde_json::json!(spectrum(&self.post, self.w, sr));
+            if has_pre {
+                v["pre"] = serde_json::json!(spectrum(&self.pre, self.w, sr));
+            }
+        }
+        self.in_peak = 0.0;
+        self.out_peak = 0.0;
+        self.gr = 0.0;
+        self.ll = 0.0;
+        self.rr = 0.0;
+        self.lr = 0.0;
+        self.fresh = false;
+        Some(v)
+    }
+}
+
+/// Magnitude spectrum of the newest TAP_N samples of a ring, in whole dB (0 dB = a full-scale
+/// sine), at TAP_BANDS log-spaced frequencies from 20 Hz to 20 kHz.
+fn spectrum(ring: &[f32], w: usize, sr: f64) -> Vec<i32> {
+    let mut re: Vec<f64> = (0..TAP_N).map(|i| ring[(w + i) & (TAP_N - 1)] as f64 * hann(i, TAP_N)).collect();
+    let mut im = vec![0.0; TAP_N];
+    fft(&mut re, &mut im);
+    let power = |k: usize| re[k] * re[k] + im[k] * im[k];
+    let freq = |b: f64| 20.0 * 1000f64.powf(b / (TAP_BANDS - 1) as f64);
+    let bin = |f: f64| f * TAP_N as f64 / sr;
+    let top = TAP_N / 2 - 1;
+    // a Hann window halves the amplitude, and the energy of a real sine is split over two bins
+    let scale = (4.0 / TAP_N as f64).powi(2);
+    (0..TAP_BANDS)
+        .map(|b| {
+            let lo = bin(freq(b as f64 - 0.5));
+            let hi = bin(freq(b as f64 + 0.5));
+            let p = if hi - lo < 1.0 {
+                // narrower than one bin (low frequencies): read between the two nearest bins
+                let c = bin(freq(b as f64)).min(top as f64);
+                let k = (c.floor() as usize).min(top - 1);
+                let t = c - k as f64;
+                power(k) * (1.0 - t) + power(k + 1) * t
+            } else {
+                let (a, z) = ((lo.ceil() as usize).min(top), (hi.floor() as usize).min(top));
+                (a..=z.max(a)).map(power).fold(0.0, f64::max)
+            };
+            (10.0 * (p * scale).max(1e-12).log10()).round() as i32
+        })
+        .collect()
 }
 
 struct RtInst {
     id: String,
     kind: String,
     dev: Box<dyn Instrument>,
+    /// Saved plugin state this instance was created with (part of its identity).
+    state: Option<String>,
     sample: Option<String>,
     zones: Vec<Zone>,
+    tap: Option<Box<Tap>>,
 }
 
 struct RtTrack {
@@ -86,6 +206,8 @@ pub struct Engine {
     levels: Vec<Vec<usize>>,
     total_latency: usize,
     synced_rev: Option<u64>,
+    /// Devices the UI is watching: (device id, whether it wants spectra).
+    probes: Vec<(String, bool)>,
 }
 
 impl Engine {
@@ -105,6 +227,67 @@ impl Engine {
             levels: vec![],
             total_latency: 0,
             synced_rev: None,
+            probes: vec![],
+        }
+    }
+
+    /// Choose which devices are watched for the UI (levels, gain reduction, spectra).
+    pub fn set_probes(&mut self, probes: Vec<(String, bool)>) {
+        self.probes = probes;
+        self.apply_probes();
+    }
+
+    fn apply_probes(&mut self) {
+        let probes = &self.probes;
+        let fit = |id: &str, tap: &mut Option<Box<Tap>>| match probes.iter().find(|p| p.0 == id) {
+            None => *tap = None,
+            Some((_, fft)) => {
+                if tap.as_ref().map(|t| t.fft != *fft).unwrap_or(true) {
+                    *tap = Some(Tap::new(*fft));
+                }
+            }
+        };
+        for t in self.tracks.iter_mut().flatten() {
+            if let Some(i) = t.inst.as_mut() {
+                fit(&i.id, &mut i.tap);
+            }
+            for f in t.fx.iter_mut() {
+                fit(&f.id, &mut f.tap);
+            }
+        }
+    }
+
+    /// Readings from the watched devices since the last call.
+    pub fn probe_frames(&mut self) -> Vec<serde_json::Value> {
+        let sr = self.sr;
+        let mut out = vec![];
+        for t in self.tracks.iter_mut().flatten() {
+            if let Some(i) = t.inst.as_mut() {
+                if let Some(v) = i.tap.as_mut().and_then(|tap| tap.frame(&i.id, sr, false)) {
+                    out.push(v);
+                }
+            }
+            for f in t.fx.iter_mut() {
+                if let Some(v) = f.tap.as_mut().and_then(|tap| tap.frame(&f.id, sr, true)) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Set a device parameter on the running graph only, so a control can be heard while it
+    /// is dragged. The project is untouched; the next project change restores its values.
+    pub fn live_param(&mut self, device: &str, name: &str, v: f64) {
+        for t in self.tracks.iter_mut().flatten() {
+            if let Some(i) = t.inst.as_mut().filter(|i| i.id == device) {
+                i.dev.set_param(name, v);
+                return;
+            }
+            if let Some(f) = t.fx.iter_mut().find(|f| f.id == device) {
+                f.dev.set_param(name, v);
+                return;
+            }
         }
     }
 
@@ -167,6 +350,18 @@ impl Engine {
 
     pub fn meters(&self) -> Vec<(String, [f64; 2])> {
         self.tracks.iter().flatten().map(|t| (t.id.clone(), t.peak)).collect()
+    }
+
+    /// The saved plugin state a device refers to, read from the project folder.
+    fn load_state(&self, d: &crate::model::Device) -> Option<Vec<u8>> {
+        let path = d.state.as_ref()?;
+        match std::fs::read(self.dir.join(path)) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                eprintln!("{}: cannot read the patch state {path}: {e}; the plugin keeps its starting sound", d.id);
+                None
+            }
+        }
     }
 
     fn load_audio(&mut self, path: &str) -> Option<Arc<AudioData>> {
@@ -248,10 +443,15 @@ impl Engine {
             // instrument
             match &pt.instrument {
                 Some(d) => {
-                    let keep = rt.inst.as_ref().map(|i| i.id == d.id && i.kind == d.kind).unwrap_or(false);
+                    // a different patch is a different instrument: plugins restore state once, at creation
+                    let keep = rt.inst.as_ref().map(|i| i.id == d.id && i.kind == d.kind && i.state == d.state).unwrap_or(false);
                     if !keep {
                         let seed = hash_str(&d.id);
-                        rt.inst = create_instrument(&d.kind, sr, seed).map(|dev| RtInst { id: d.id.clone(), kind: d.kind.clone(), dev, sample: None, zones: vec![] });
+                        rt.inst = None; // let the old plugin process go before starting the new one
+                        rt.inst = create_instrument(&d.kind, sr, seed).map(|dev| RtInst { id: d.id.clone(), kind: d.kind.clone(), dev, state: d.state.clone(), sample: None, zones: vec![], tap: None });
+                        if let (Some(inst), Some(bytes)) = (rt.inst.as_mut(), self.load_state(d)) {
+                            inst.dev.set_state(&bytes);
+                        }
                         rt.pending_off.clear();
                     }
                     let sample = if d.sample != rt.inst.as_ref().and_then(|i| i.sample.clone()) {
@@ -292,10 +492,15 @@ impl Engine {
             // effects
             let mut old_fx: Vec<RtFx> = std::mem::take(&mut rt.fx);
             for d in &pt.effects {
-                let mut fx = match old_fx.iter().position(|f| f.id == d.id && f.kind == d.kind) {
+                let mut fx = match old_fx.iter().position(|f| f.id == d.id && f.kind == d.kind && f.state == d.state) {
                     Some(i) => old_fx.swap_remove(i),
                     None => match create_effect(&d.kind, sr) {
-                        Some(dev) => RtFx { id: d.id.clone(), kind: d.kind.clone(), dev, bypass: false, key: None },
+                        Some(mut dev) => {
+                            if let Some(bytes) = self.load_state(d) {
+                                dev.set_state(&bytes);
+                            }
+                            RtFx { id: d.id.clone(), kind: d.kind.clone(), dev, state: d.state.clone(), bypass: false, key: None, tap: None }
+                        }
                         None => continue,
                     },
                 };
@@ -326,6 +531,7 @@ impl Engine {
         }
         self.compute_order();
         self.compute_latency();
+        self.apply_probes();
     }
 
     /// Solo rules. A soloed source is heard through all its routes. A soloed bus is heard with
@@ -638,6 +844,9 @@ fn process_block(rt: &mut RtTrack, pt: &Track, ctx: &BlockCtx, o: usize, n: usiz
                 if cur < n {
                     inst.dev.process(&mut rt.buf[o + cur..o + n]);
                 }
+                if let Some(tap) = inst.tap.as_mut() {
+                    tap.post(&rt.buf[o..o + n], None);
+                }
             }
         }
         TrackKind::Audio => {
@@ -692,19 +901,24 @@ fn process_block(rt: &mut RtTrack, pt: &Track, ctx: &BlockCtx, o: usize, n: usiz
 
     // ---- effects
     for fx in rt.fx.iter_mut() {
-        if fx.bypass {
-            continue;
+        if let Some(tap) = fx.tap.as_mut() {
+            tap.pre(&rt.buf[o..o + n]);
         }
-        for lane in &pt.automation {
-            if let Some(param) = lane.target.strip_prefix(fx.id.as_str()).and_then(|r| r.strip_prefix(':')) {
-                if let Some(v) = lane.value_at(tick0) {
-                    fx.dev.set_param(param, v);
+        if !fx.bypass {
+            for lane in &pt.automation {
+                if let Some(param) = lane.target.strip_prefix(fx.id.as_str()).and_then(|r| r.strip_prefix(':')) {
+                    if let Some(v) = lane.value_at(tick0) {
+                        fx.dev.set_param(param, v);
+                    }
                 }
             }
+            let key = fx.key.and_then(|k| ctx.tracks.get(k)).and_then(|t| t.as_ref()).filter(|t| t.pre.len() >= o + n).map(|t| &t.pre[o..o + n]);
+            let fctx = FxCtx { sr, tempo: ctx.tempo, key };
+            fx.dev.process(&mut rt.buf[o..o + n], &fctx);
         }
-        let key = fx.key.and_then(|k| ctx.tracks.get(k)).and_then(|t| t.as_ref()).filter(|t| t.pre.len() >= o + n).map(|t| &t.pre[o..o + n]);
-        let fctx = FxCtx { sr, tempo: ctx.tempo, key };
-        fx.dev.process(&mut rt.buf[o..o + n], &fctx);
+        if let Some(tap) = fx.tap.as_mut() {
+            tap.post(&rt.buf[o..o + n], if fx.bypass { None } else { fx.dev.gain_reduction() });
+        }
     }
     if rt.is_key {
         let (pre, buf) = (&mut rt.pre, &rt.buf);

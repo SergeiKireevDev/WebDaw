@@ -25,7 +25,20 @@ pub struct RenderOpts {
 
 impl RenderOpts {
     pub fn full(project: &Project) -> RenderOpts {
-        RenderOpts { from: 0, to: project.length.max(project.content_end()), tail: 2.0, oversample: 2, sample_rate: None, tracks: vec![], dry_master: false }
+        RenderOpts { from: 0, to: project.length.max(project.content_end()), tail: 2.0, oversample: default_oversample(project), sample_rate: None, tracks: vec![], dry_master: false }
+    }
+}
+
+/// Oversampling used when the caller does not ask for one: 2x, unless the project hosts
+/// plugins. Oversampling runs the whole engine, plugins included, at a multiple of the sample
+/// rate, and a plugin may sound different there than at the rate live playback uses (a Surge XT
+/// bass patch measured 18 dB quieter at 96 kHz than at 48 kHz). The built-in devices are written
+/// to sound the same at any rate, so only they are oversampled by default.
+pub fn default_oversample(project: &Project) -> usize {
+    if project.tracks.iter().flat_map(|t| t.devices()).any(|d| d.kind.starts_with("clap:")) {
+        1
+    } else {
+        2
     }
 }
 

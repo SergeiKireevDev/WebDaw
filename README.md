@@ -70,16 +70,119 @@ daw call render '{}'      # writes a WAV and returns loudness, peaks, band balan
   with their parameters available to commands, automation and the UI. Each plugin instance
   runs in its own child process; one that crashes or hangs is bypassed and the server keeps
   running. `DAW_CLAP_INPROCESS=1` loads plugins into the server instead.
-- **Web UI**: arrangement, piano roll, device panels generated from the device registry,
-  automation lanes, mixer strip per track, history with actor names, command palette
+- **Plugin patches**: a plugin's own presets are found through its CLAP preset discovery
+  factory and loaded with `"patch"` on `add_track`, `add_device` or `set_device`, by name
+  (`"Basses/Bass 2"`, or just `"Bass 2"` when only one patch is called that) or by file path.
+  `describe "patches:<kind>"` lists the folders and `describe "patches:<kind> warm pad"`
+  searches the names. The plugin loads the file itself; the state it ends up in is saved in
+  the project (`plugin-state/`), restored before params on every render, and params set
+  afterwards adjust the patch. `"patch": null` returns to the plugin's starting sound.
+- **Web UI**: arrangement, piano roll, a purpose-built panel for every device (EQ curve with
+  draggable bands over a live before/after spectrum, compressor transfer curve with gain
+  reduction history, limiter, filter, reverb tail, delay taps, saturation curve, stereo field,
+  synth with envelope and filter editors, drum pads, sampler map; CLAP plugins get a knob per
+  parameter). Controls are heard while they move and saved as one undo step on release.
+  The mixer is the first tab, with a channel strip per track that follows the track selected
+  in the arrangement: one send slot per bus (so a bus reads across
+  the mixer as a row, and shows what it receives), output routing, pan, fader and meter.
+  The Automation tab opens on every lane of the song, stacked under the arrangement on the
+  same time axis; double-click a lane to edit it. History with actor names, command palette
   (Ctrl+K, which also accepts raw JSON commands), live audio streamed from the server,
   MIDI keyboard input.
+
+## Live device data
+
+The WebSocket (`/api/ws`) carries two extra message types that the device panels use. Neither
+changes the project.
+
+- `{"type":"probe","devices":[{"id":"bass/eq","fft":true}]}` asks the server to watch devices.
+  About 25 times a second it then sends `{"type":"probe","devices":[{id, in, out, gr, corr,
+  side, pre, post}]}`: peak level in and out (dB), gain reduction (dB), stereo correlation,
+  share of side energy, and with `fft` the spectrum before and after the device (128 points,
+  20 Hz to 20 kHz, dB). Send an empty list to stop.
+- `{"type":"param","device":"bass/eq","params":{"mid1_freq":900}}` sets parameters on the
+  running engine only, so a control can be heard while it is dragged. The next project change
+  restores the saved values; commit with `set_device` to keep them.
+
+## Comments
+
+Right-click anything that has a menu (a track, a clip, a spot on a lane, the ruler or the loop,
+selected notes, a knob, a device, an automation lane) and choose **Comment…**. The palette
+(Ctrl+K) has "Comment on the selection" for the same thing without a menu. The server posts
+the comment as JSON to one webhook address and reports back whether it was accepted.
+
+The **Comments** section on the right lists the comments made on the song, newest first, each
+with the receiver's reaction. It folds down to a strip at the edge (click its title), which
+still counts the comments not yet cleared. The link under a comment
+goes back to what it was about: it selects the track and clip that were selected then, sets
+the loop and (when the song is not playing) the playhead as they were, opens the tab the
+target lives in and picks the target out (the notes are selected again, the knob or device
+flashes, the automation lane opens). What has been deleted since is named; the rest is restored.
+
+The address comes from `daw serve --webhook URL`, then `$DAW_WEBHOOK`, then the project's
+`.webhook` file. The first comment asks for it if none is set, and the dialog or
+`POST /api/webhook {"url": "…"}` changes it (an empty url turns comments off); both write
+`.webhook`. Agents can comment too: `POST /api/comment {"text", "target", "context", "actor"}`.
+
+```json
+{
+  "event": "comment", "id": "c19b0f3a2c41-7", "text": "too loud in the chorus", "author": "human", "time": 1796947200,
+  "project": {"name": "Neon Rain", "folder": "neon-rain", "revision": 212},
+  "target": {"kind": "clip", "label": "Clip “Bass A” on Bass, 5.1–9.1", "clip": "bass-a", "name": "Bass A",
+             "track": "bass", "from": 16, "to": 32, "from_pos": "5.1", "to_pos": "9.1"},
+  "context": {"playhead": 18.5, "tab": "roll", "selection": {"track": "bass", "clip": "bass-a", "loop": [16, 32]}},
+  "source": "http://127.0.0.1:7890"
+}
+```
+
+The receiver can react to a comment. The payload's `"reaction": {"url", "key"}` is an address
+on this server and a key for that one comment, so the receiver needs no token:
+`POST <url> {"reaction": "eyes", "key": "<key>", "actor": "claude"}`. With the token,
+`POST /api/comment/<id>/reaction {"reaction", "actor"}` does the same. `eyes` says someone
+is looking at it, `cleared` that it has been dealt with; a comment has one reaction at a time,
+and open clients show it at once. `GET /api/comments` lists the comments with their target,
+context and reaction. The latest 200 are kept, in the project's `.comments.json` (not part of
+`project.json`, and ignored by git: it holds the reaction keys).
+
+### Comments answered by Claude
+
+`scripts/comment-bridge.mjs` is a small local server that turns each comment into a prompt for
+a Claude Code session in [Oyster](http://127.0.0.1:8080), one session per project (named
+"Web DAW comments · <project>"), running Opus 5.5 by default. The bridge sets the
+reactions: `eyes` as soon as the session has the comment, and `cleared` when the agent, having
+made the change through the DAW API as actor `claude`, reports it with the
+`POST /done/<token>` address it was given in its prompt. A comment it could not act on keeps its `eyes`.
+
+```sh
+node scripts/comment-bridge.mjs     # prints the webhook address, http://127.0.0.1:7810/hook/<secret>
+daw serve --project projects/my-song --webhook "http://127.0.0.1:7810/hook/<secret>"
+```
+
+The bridge works out which folder on this machine a comment's project lives in, and gives the
+session that path (with its `.token` and the server's address): the port in the comment's
+reaction address identifies the `daw serve` process that sent it, whose `--project` argument
+and working directory give the folder. Failing that it tries `projects/<folder>`. Either way
+the folder's `project.json` must carry the commented song's name.
+
+The secret in the address is what lets a comment through, since a comment ends up as a prompt
+for an agent that can edit files; the bridge listens on 127.0.0.1 only. It reads Oyster's token
+from `$OYSTER_TOKEN` or `~/oyster/.ui-token`; the header of the script lists the other settings
+(port, model, workspace).
+
+`project` and the ids are there to look things up: the receiver is expected to read the
+project itself (the folder, or `GET /api/project`) at that revision.
+
+`target.kind` is one of `project`, `track`, `clip`, `notes` (with each note's pitch, start,
+length and velocity), `range`, `position`, `param`, `device`, `automation` or `control`.
+Positions are in quarter-note beats from the start of the song, as in commands, with the
+bar.beat reading beside them. Delivery is one attempt with a 10 second timeout; a failure is
+shown in the dialog, which keeps the text.
 
 ## Tests
 
 ```sh
 cargo test --release                     # 23 tests
-node scripts/uitest.mjs "http://127.0.0.1:7899/?token=<token>" target/ui   # 25 browser checks
+node scripts/uitest.mjs "http://127.0.0.1:7899/?token=<token>" target/ui   # 97 browser checks
 ```
 
 The Rust tests measure the audio rather than only exercising code: render determinism,
@@ -98,9 +201,15 @@ against a scratch project, never one you care about.
   what you hear while editing is the same engine without them.
 - **Live audio is streamed from the server**, so playing a MIDI keyboard through a remote
   server has network latency. Local use is fine.
-- **Plugin support is CLAP on Linux only.** VST3 and LV2 are not implemented. Plugin state
-  blobs and plugin GUIs are not supported: a project stores parameter values. The CLAP host
-  has been tested against the test plugins in this repository, not against commercial plugins.
+- **Plugin support is CLAP on Linux only.** VST3 and LV2 are not implemented, and plugin GUIs
+  are not shown. Plugin state is saved when a patch is loaded, not captured from a running
+  plugin, so anything changed outside params and patches is not kept. Patches need a plugin
+  with the CLAP preset-load extension; the patch list is shared by all plugins in one file,
+  and the web UI does not browse patches yet. The host is tested against the test plugins in
+  this repository and has been run with Surge XT 1.3.4, whose 3008 factory and third-party
+  patches all load. Surge XT needs its data folder where it looks for it
+  (`~/.local/share/surge-xt`, `/usr/share/surge-xt`, or `$XDG_DATA_HOME/surge-xt`), and most
+  of its patches do not render identically twice (free-running oscillators and LFOs).
 - **Time-stretch is WSOLA.** It keeps pitch and level and suits vocals and sustained material
   at moderate ratios; sharp transients can double at large ratios. It is not a substitute for
   the dedicated stretch engines in commercial DAWs.

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 const USAGE: &str = "daw - web DAW server
 
 USAGE:
-  daw serve  [--project DIR] [--port 7890] [--host 127.0.0.1] [--token T] [--web DIR]
+  daw serve  [--project DIR] [--port 7890] [--host 127.0.0.1] [--token T] [--web DIR] [--webhook URL]
       Run the server: web UI, REST API, WebSocket and MCP endpoint (POST /mcp).
+      Comments made in the UI are posted as JSON to the webhook: --webhook, then $DAW_WEBHOOK,
+      then the project's .webhook file (written when the address is set from the UI).
   daw mcp    [--url http://127.0.0.1:7890] [--token T] [--actor NAME]
       MCP over stdio, bridged to a running server (for agents that launch a local command).
   daw call   TOOL [JSON_ARGS] [--url URL] [--token T] [--actor NAME] [--out FILE]
@@ -87,14 +89,25 @@ fn resolve_token(flag: Option<&String>, project: &Path, create: bool) -> String 
     String::new()
 }
 
+fn resolve_webhook(flag: Option<&String>, project: &Path) -> anyhow::Result<Option<String>> {
+    let given = flag.cloned().filter(|u| !u.trim().is_empty()).or_else(|| std::env::var("DAW_WEBHOOK").ok().filter(|u| !u.trim().is_empty()));
+    match given {
+        Some(u) => daw::app::check_webhook(&u).map_err(|e| anyhow::anyhow!(e)),
+        // a file that no longer holds an address is ignored rather than fatal: the UI can set a new one
+        None => Ok(std::fs::read_to_string(project.join(".webhook")).ok().and_then(|u| daw::app::check_webhook(&u).ok().flatten())),
+    }
+}
+
 fn main() {
     let args = parse_args();
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     let project = PathBuf::from(args.flags.get("project").cloned().unwrap_or_else(|| "projects/default".into()));
     // plugin child processes: these load plugin code so the server never has to
-    if cmd == "plugin-scan" || cmd == "plugin-host" {
+    if matches!(cmd, "plugin-scan" | "plugin-host" | "plugin-presets" | "plugin-preset") {
         let result = match (cmd, &args.pos[1..]) {
             ("plugin-scan", [file]) => daw::clap_host::child_scan(Path::new(file)),
+            ("plugin-presets", [file]) => daw::clap_host::child_presets(Path::new(file)),
+            ("plugin-preset", [file, kind, preset, out]) => daw::clap_host::child_preset(Path::new(file), kind, Path::new(preset), Path::new(out)),
             ("plugin-host", [file, kind, sr, socket]) => daw::clap_host::child_host(Path::new(file), kind, sr.parse().unwrap_or(48000.0), Path::new(socket)),
             _ => Err("internal command; not meant to be run by hand".to_string()),
         };
@@ -133,9 +146,14 @@ fn serve(args: &Args, project: &Path) -> anyhow::Result<()> {
     let host = args.flags.get("host").cloned().unwrap_or_else(|| "127.0.0.1".into());
     let port: u16 = args.flags.get("port").and_then(|p| p.parse().ok()).unwrap_or(7890);
     let web = PathBuf::from(args.flags.get("web").cloned().unwrap_or_else(|| "web".into()));
+    let webhook = resolve_webhook(args.flags.get("webhook"), project)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let app = App::new(store, web, token.clone());
+        *app.webhook.lock().unwrap() = webhook;
+        // a server listening on every address is reached locally through the loopback one
+        let local = if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host.as_str() };
+        *app.local_url.lock().unwrap() = if local.contains(':') { format!("http://[{local}]:{port}") } else { format!("http://{local}:{port}") };
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| anyhow::anyhow!("cannot listen on {host}:{port}: {e}"))?;
         println!("Web DAW serving project {}", project.display());
         println!("  UI:   http://{host}:{port}/?token={token}");

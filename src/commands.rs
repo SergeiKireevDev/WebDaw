@@ -38,10 +38,11 @@ pub fn command_docs() -> Vec<CommandDoc> {
         c("add_track", "Add a track. Instrument tracks get an instrument device; bus tracks receive other tracks via `output` or sends.", vec![
             f("name", "string", true, "Display name; the id is derived from it (\"Lead Synth\" -> lead-synth)"),
             f("kind", "string", false, "instrument (default), audio or bus"),
-            f("instrument", "string", false, "Instrument kind for instrument tracks: synth (default), drums, sampler"),
+            f("instrument", "string", false, "Instrument kind for instrument tracks: synth (default), drums, sampler, or an installed clap:<id> instrument"),
             f("sample", "string", false, "Sampler: one WAV path"),
             f("zones", "array|object", false, "Sampler: multi-sample map, see add_device"),
             f("preset", "string", false, "Instrument preset name (see describe device:<kind>)"),
+            f("patch", "string", false, "A CLAP plugin's own preset: a name from describe \"patches:<kind>\" (e.g. \"Basses/Attack Bass\", or just the last part when unambiguous) or a path to one of its preset files. Loads the whole sound; params given alongside are applied on top"),
             f("params", "object", false, "Instrument param overrides"),
             f("volume_db", "number", false, "Fader, dB"),
             f("pan", "number", false, "-1 (left) .. 1 (right)"),
@@ -65,6 +66,7 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("track", "id", true, "Track id (use \"master\" for the master chain)"),
             f("kind", "string", true, "Device kind (see describe devices)"),
             f("preset", "string", false, "Preset name"),
+            f("patch", "string", false, "A CLAP plugin's own preset: a name from describe \"patches:<kind>\" (e.g. \"Basses/Attack Bass\", or just the last part when unambiguous) or a path to one of its preset files. Loads the whole sound; params given alongside are applied on top"),
             f("params", "object", false, "Param overrides; enum params accept labels, e.g. {\"mode\":\"tube\"}"),
             f("sidechain", "string", false, "Track id that keys this device (compressor)"),
             f("sample", "string", false, "WAV path relative to the project folder (sampler)"),
@@ -76,6 +78,7 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("device", "id", true, "Device id"),
             f("params", "object", false, "Params to change"),
             f("preset", "string", false, "Load a preset first (resets other params to defaults)"),
+            f("patch", "string|null", false, "A CLAP plugin's own preset: a name from describe \"patches:<kind>\" (e.g. \"Basses/Attack Bass\", or just the last part when unambiguous) or a path to one of its preset files. Loads the whole sound; params given alongside are applied on top; null returns to the plugin's starting sound"),
             f("bypass", "bool", false, ""),
             f("sidechain", "string|null", false, "Key track id"),
             f("sample", "string|null", false, "Sample path"),
@@ -102,6 +105,10 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("clip", "id", true, "Clip id"),
             f("at", "position", true, "Timeline position inside the clip"),
         ], r#"{"cmd":"split_clip","clip":"vocals/take1","at":"7.1.0"}"#),
+        c("trim_clip", "Move the left edge of a clip while its content and its end stay where they are on the timeline: a later start cuts the beginning off (notes before it are removed, audio starts further into the file), an earlier start adds room in front. A looped clip is flattened into plain notes first.", vec![
+            f("clip", "id", true, "Clip id"),
+            f("start", "position", true, "New start, before the clip's end. An audio clip cannot start before its file does"),
+        ], r#"{"cmd":"trim_clip","clip":"vocals/take1","start":"5.3.0"}"#),
         c("set_clip", "Move, resize, rename, mute or re-loop a clip; for audio clips also gain, offset, transpose, stretch and fades.", vec![
             f("clip", "id", true, "Clip id"),
             f("start", "position", false, ""),
@@ -124,6 +131,11 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("name", "string", false, "Name of the copy"),
             f("transpose", "integer", false, "Semitones to shift the copy's notes"),
         ], r#"{"cmd":"duplicate_clip","clip":"bass/verse","start":"9.1.0"}"#),
+        c("paste_clip", "Insert a clip from its full data, as read from the project (cut, copy and paste).", vec![
+            f("track", "id", true, "Target track, of the kind the clip needs"),
+            f("start", "position", true, "Where the pasted clip starts"),
+            f("data", "object", true, "A clip object as it appears in the project; its id and start are ignored"),
+        ], r#"{"cmd":"paste_clip","track":"bass","start":"9.1.0","data":{"name":"verse","length":3840,"notes":[{"pitch":33,"start":0,"length":480,"velocity":100}]}}"#),
         c("add_notes", "Add notes to a clip.", vec![
             f("clip", "id", true, "Clip id"),
             f("notes", "notes", false, "Same formats as add_clip"),
@@ -243,6 +255,24 @@ fn track_idx(p: &Project, id: &str) -> R<usize> {
     })
 }
 
+/// The notes a clip plays, with its loop written out.
+fn flat_notes(clip: &Clip) -> Vec<Note> {
+    let loop_len = clip.loop_length.filter(|l| *l > 0).unwrap_or(clip.length);
+    let mut flat = vec![];
+    let mut base = 0;
+    while base < clip.length {
+        for n in &clip.notes {
+            let s = base + n.start;
+            if n.start >= loop_len || s >= clip.length {
+                break;
+            }
+            flat.push(Note { start: s, length: n.length.min(clip.length - s), ..*n });
+        }
+        base += loop_len;
+    }
+    flat
+}
+
 fn clip_loc(p: &Project, id: &str) -> R<(usize, usize)> {
     for (ti, t) in p.tracks.iter().enumerate() {
         if let Some(ci) = t.clips.iter().position(|c| c.id == id) {
@@ -283,7 +313,7 @@ fn make_device(p: &Project, track_id: &str, kind: &str, o: &Map<String, Value>) 
         let hint = suggest(kind, kinds.iter()).map(|s| format!("; did you mean \"{s}\"")).unwrap_or_default();
         format!("unknown device kind \"{kind}\"{hint}. Kinds: {}", kinds.join(", "))
     })?;
-    let mut d = Device { id: unique_id(&format!("{track_id}/{}", if kind.starts_with("clap:") { crate::clap_host::short_name(kind) } else { kind.to_string() }), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![] };
+    let mut d = Device { id: unique_id(&format!("{track_id}/{}", if kind.starts_with("clap:") { crate::clap_host::short_name(kind) } else { kind.to_string() }), &p.all_ids()), kind: kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![], state: None, patch: None };
     apply_device_fields(p, &mut d, o)?;
     Ok(d)
 }
@@ -298,6 +328,36 @@ fn apply_device_fields(p: &Project, d: &mut Device, o: &Map<String, Value>) -> R
         d.params = spec.defaults();
         for (k, v) in &preset.1 {
             d.params.insert(k.to_string(), *v);
+        }
+    }
+    if o.contains_key("patch") {
+        if let Some(e) = o.get("__patch_error").and_then(|e| e.as_str()) {
+            return Err(e.to_string());
+        }
+        match o.get("patch") {
+            Some(Value::Null) => {
+                // back to the plugin's own starting state
+                if d.state.take().is_some() {
+                    d.params = spec.defaults();
+                }
+                d.patch = None;
+            }
+            Some(Value::String(_)) => {
+                // the store loads the patch in the plugin and hands over what it produced
+                let loaded = o.get("__patch").and_then(|v| v.as_object()).ok_or("a patch can only be loaded by a running server or `daw call`: it needs the plugin")?;
+                let state = loaded.get("state").and_then(|v| v.as_str()).ok_or("patch state missing")?;
+                d.state = Some(safe_path(state)?);
+                d.patch = loaded.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                d.params = spec.defaults();
+                if let Some(values) = loaded.get("params").and_then(|v| v.as_object()) {
+                    for (k, v) in values {
+                        if let (Some(ps), Some(x)) = (spec.param(k), v.as_f64()) {
+                            d.params.insert(k.clone(), x.clamp(ps.min, ps.max));
+                        }
+                    }
+                }
+            }
+            _ => return Err("\"patch\" must be a patch name, a preset file path, or null".into()),
         }
     }
     if let Some(params) = o.get("params") {
@@ -702,16 +762,16 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
                 let ik = opt_str(o, "instrument")?.unwrap_or("synth");
                 let spec = devices::spec(ik).filter(|s| s.instrument).ok_or_else(|| format!("\"{ik}\" is not an instrument; use synth, drums, sampler or an installed clap:<id> instrument"))?;
                 let mut sub = Map::new();
-                for k in ["preset", "params", "sample", "zones"] {
+                for k in ["preset", "patch", "__patch", "__patch_error", "params", "sample", "zones"] {
                     if let Some(v) = o.get(k) {
                         sub.insert(k.to_string(), v.clone());
                     }
                 }
-                let mut d = Device { id: format!("{id}/{}", if ik.starts_with("clap:") { crate::clap_host::short_name(ik) } else { ik.to_string() }), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![] };
+                let mut d = Device { id: format!("{id}/{}", if ik.starts_with("clap:") { crate::clap_host::short_name(ik) } else { ik.to_string() }), kind: spec.kind.to_string(), params: spec.defaults(), bypass: false, sidechain: None, sample: None, zones: vec![], state: None, patch: None };
                 apply_device_fields(p, &mut d, &sub)?;
                 t.instrument = Some(d);
-            } else if o.contains_key("instrument") || o.contains_key("preset") || o.contains_key("params") {
-                return Err("instrument, preset and params only apply to instrument tracks".into());
+            } else if o.contains_key("instrument") || o.contains_key("preset") || o.contains_key("patch") || o.contains_key("params") {
+                return Err("instrument, preset, patch and params only apply to instrument tracks".into());
             }
             // keep the master last
             let master_pos = p.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(p.tracks.len());
@@ -909,19 +969,7 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
                 ra.fade_in = 0.0;
                 la.fade_out = 0.0;
             } else {
-                let loop_len = clip.loop_length.filter(|l| *l > 0).unwrap_or(clip.length);
-                let mut flat = vec![];
-                let mut base = 0;
-                while base < clip.length {
-                    for n in &clip.notes {
-                        let s = base + n.start;
-                        if n.start >= loop_len || s >= clip.length {
-                            break;
-                        }
-                        flat.push(Note { start: s, length: n.length.min(clip.length - s), ..*n });
-                    }
-                    base += loop_len;
-                }
+                let flat = flat_notes(&clip);
                 left.loop_length = None;
                 right.loop_length = None;
                 left.notes = flat.iter().filter(|n| n.start < cut).map(|n| Note { length: n.length.min(cut - n.start), ..*n }).collect();
@@ -934,6 +982,38 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             p.tracks[ti].clips.push(right);
             p.tracks[ti].clips.sort_by_key(|c| c.start);
             Ok(ids)
+        }
+        "trim_clip" => {
+            let (ti, ci) = clip_loc(p, get_str(o, "clip")?)?;
+            let mut at = parse_pos(&o["start"], m)?;
+            let clip = &mut p.tracks[ti].clips[ci];
+            let end = clip.start + clip.length;
+            if at < 0 || at >= end {
+                return Err(format!("the new start {} must be before the end of clip \"{}\" ({})", format_pos(at, m), clip.id, format_pos(end, m)));
+            }
+            if let Some(a) = clip.audio.as_mut() {
+                // seconds of the file per tick of the timeline
+                let rate = 60.0 / p.tempo / PPQ as f64 * 2f64.powf(a.transpose / 12.0) / a.stretch;
+                // the clip cannot start before the file does
+                let earliest = clip.start - (a.offset / rate).floor() as i64;
+                at = at.max(earliest);
+                a.offset = (a.offset + (at - clip.start) as f64 * rate).max(0.0);
+            } else {
+                let cut = at - clip.start;
+                if clip.loop_length.is_some() {
+                    clip.notes = flat_notes(clip);
+                    clip.loop_length = None;
+                }
+                clip.notes.retain(|n| n.start >= cut);
+                for n in clip.notes.iter_mut() {
+                    n.start -= cut;
+                }
+            }
+            clip.start = at;
+            clip.length = end - at;
+            let res = json!({ "clip": clip.id, "start": format_pos(at, m) });
+            p.tracks[ti].clips.sort_by_key(|c| c.start);
+            Ok(res)
         }
         "remove_clip" => {
             let (ti, ci) = clip_loc(p, get_str(o, "clip")?)?;
@@ -1015,6 +1095,42 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             let id = clip.id.clone();
             p.tracks[dest].clips.push(clip);
             p.tracks[dest].clips.sort_by_key(|c| c.start);
+            Ok(json!({ "clip": id }))
+        }
+        "paste_clip" => {
+            let tid = get_str(o, "track")?.to_string();
+            let ti = track_idx(p, &tid)?;
+            let mut data = o.get("data").and_then(|v| v.as_object()).cloned().ok_or("\"data\" must be a clip object")?;
+            data.entry("id").or_insert(json!(""));
+            data.insert("start".into(), json!(0));
+            let mut clip: Clip = serde_json::from_value(Value::Object(data)).map_err(|e| format!("\"data\" is not a clip: {e}"))?;
+            clip.start = parse_pos(&o["start"], m)?;
+            if clip.start < 0 || clip.length <= 0 {
+                return Err("clip start must be >= 0 and length > 0".into());
+            }
+            let need = if clip.audio.is_some() { TrackKind::Audio } else { TrackKind::Instrument };
+            if p.tracks[ti].kind != need {
+                return Err(format!("clip cannot be pasted on \"{tid}\": wrong track kind"));
+            }
+            if let Some(a) = clip.audio.as_mut() {
+                a.path = safe_path(&a.path)?;
+                clip.notes.clear();
+                clip.loop_length = None;
+                let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && v >= lo && v <= hi;
+                if !(ok(a.offset, 0.0, 36000.0) && ok(a.gain_db, -70.0, 24.0) && ok(a.transpose, -48.0, 48.0) && ok(a.stretch, 0.25, 4.0) && ok(a.fade_in, 0.0, 600.0) && ok(a.fade_out, 0.0, 600.0)) {
+                    return Err("audio clip settings are out of range".into());
+                }
+            }
+            if clip.loop_length.is_some_and(|l| l <= 0) || clip.notes.iter().any(|n| n.start < 0 || n.length <= 0 || n.pitch > 127 || n.velocity > 127) {
+                return Err("clip notes or loop length are out of range".into());
+            }
+            if clip.name.trim().is_empty() {
+                clip.name = "clip".into();
+            }
+            clip.id = unique_id(&format!("{tid}/{}", slugify(&clip.name)), &p.all_ids());
+            let id = clip.id.clone();
+            p.tracks[ti].clips.push(clip);
+            p.tracks[ti].clips.sort_by_key(|c| c.start);
             Ok(json!({ "clip": id }))
         }
         "add_notes" | "set_notes" => {

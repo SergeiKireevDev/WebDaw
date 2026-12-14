@@ -35,6 +35,13 @@ pub fn host_checks() -> Value {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(target.join("release/libclap_test.so"), dir.join("test.clap")).unwrap();
     std::env::set_var("CLAP_PATH", &dir);
+    // the sine plugin's patch library: "<level> <octave>" files
+    let presets = dir.join("presets");
+    std::fs::create_dir_all(presets.join("Bright")).unwrap();
+    std::fs::write(presets.join("Bright/Up.tsp"), "0.25 1").unwrap();
+    std::fs::write(presets.join("Low.tsp"), "0.8 -1").unwrap();
+    std::fs::write(presets.join("notes.txt"), "not a preset").unwrap();
+    std::env::set_var("CLAP_TEST_PRESETS", &presets);
 
     // discovery
     let kinds: Vec<&str> = daw::clap_host::plugins().iter().map(|p| p.kind).collect();
@@ -106,5 +113,94 @@ pub fn host_checks() -> Value {
     // note off is delivered: silence after the note ends (2 s at 120 BPM)
     assert!(peak(&r.frames[2 * sr + 64..]) < 1e-9, "sine keeps sounding after note off");
 
+    patch_checks(&dir);
     base
+}
+
+/// A plugin's own presets: found through its discovery factory, loaded by the plugin, saved
+/// into the project as plugin state, and restored before params on every render.
+fn patch_checks(tmp: &Path) {
+    const SINE: &str = "clap:dev.webdaw.test-sine";
+    // The plugin declares a default of 0 for "level" but starts at 0.5. The spec carries the
+    // value it starts with, so a new device is not silenced by its declared defaults.
+    assert_eq!(daw::devices::spec(SINE).unwrap().params[0].default, 0.5);
+    let fresh = project(json!([
+        {"cmd":"add_track","name":"Sine","instrument":SINE},
+        {"cmd":"add_clip","track":"sine","start":"1.1.0","length":"1b","notes":"A4 1.1.0 1b"},
+    ]));
+    let r = render(&fresh, Path::new("."), &opts(&fresh));
+    assert!((peak(&r.frames) - 0.5).abs() < 1e-3, "a new plugin device should sound as the plugin starts: peak {}", peak(&r.frames));
+
+    // discovery: only files with the declared extension, named by their path in the library
+    let names: Vec<String> = daw::clap_host::presets(SINE).iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, ["Bright/Up", "Low"]);
+    let doc = daw::summary::describe(&format!("patches:{SINE}")).unwrap();
+    assert!(doc.contains("2 patches") && doc.contains("Bright (1)"), "{doc}");
+    let doc = daw::summary::describe(&format!("patches:{SINE} up")).unwrap();
+    assert!(doc.contains("Bright/Up") && !doc.contains("Low"), "{doc}");
+    assert!(daw::summary::describe(&format!("device:{SINE}")).unwrap().contains("patches: 2"));
+
+    // loading needs the plugin, so it goes through the store
+    let mut p = Project::new("t");
+    let err = apply_command(&mut p, &json!({"cmd":"add_track","name":"Sine","instrument":SINE,"patch":"Up"})).unwrap_err();
+    assert!(err.contains("running server"), "{err}");
+
+    let dir = tmp.join("patch-project");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = daw::store::Store::open(&dir).unwrap();
+    let apply = |store: &mut daw::store::Store, cmd: Value| store.apply(&[cmd], "test", "", false, None).map_err(|e| e.message);
+    apply(&mut store, json!({"cmd":"add_track","name":"Sine","instrument":SINE,"patch":"up"})).unwrap();
+    apply(&mut store, json!({"cmd":"add_clip","track":"sine","start":"1.1.0","length":"1b","notes":"A4 1.1.0 1b"})).unwrap();
+    let dev = store.project.track("sine").unwrap().instrument.clone().unwrap();
+    assert_eq!(dev.patch.as_deref(), Some("Bright/Up"));
+    assert_eq!(dev.params["level"], 0.25, "the device shows the patch's param values");
+    let state = dev.state.clone().expect("the plugin state is saved in the project");
+    assert!(dir.join(&state).is_file() && state.starts_with("plugin-state/"), "{state}");
+
+    // the octave shift exists only in the state: A4 one octave up is 880 Hz, at the patch's level
+    let cycles = |p: &Project| {
+        let r = render(p, &dir, &opts(p));
+        let sr = r.sample_rate as usize;
+        let win = &r.frames[sr / 4..sr / 4 + sr];
+        (win.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count(), peak(&r.frames))
+    };
+    let (hz, level) = cycles(&store.project);
+    assert!((878..=882).contains(&hz), "patch state not restored: {hz} Hz");
+    assert!((level - 0.25).abs() < 1e-3, "patch level {level}");
+    assert!(daw::summary::project_summary(&store.project).contains("patch=\"Bright/Up\"\n"), "no params changed since the patch: {}", daw::summary::project_summary(&store.project));
+
+    // params adjust the patch without undoing it
+    apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","params":{"level":0.5}})).unwrap();
+    let (hz, level) = cycles(&store.project);
+    assert!((878..=882).contains(&hz) && (level - 0.5).abs() < 1e-3, "{hz} Hz at {level}");
+    assert!(daw::summary::project_summary(&store.project).contains("patch=\"Bright/Up\" (level=0.5)"));
+
+    // a project reopened from disk renders the same
+    let reopened = daw::store::Store::open(&dir).unwrap();
+    assert_eq!(cycles(&reopened.project), (hz, level));
+
+    // switching patch, by full name; then back to the plugin's own starting sound
+    apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","patch":"Low"})).unwrap();
+    let (hz, level) = cycles(&store.project);
+    assert!((219..=221).contains(&hz) && (level - 0.8).abs() < 1e-3, "{hz} Hz at {level}");
+    apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","patch":null})).unwrap();
+    let dev = store.project.track("sine").unwrap().instrument.clone().unwrap();
+    assert!(dev.state.is_none() && dev.patch.is_none());
+    let (hz, level) = cycles(&store.project);
+    assert!((439..=441).contains(&hz) && (level - 0.5).abs() < 1e-3, "{hz} Hz at {level}");
+    store.undo("test", false).unwrap();
+    assert_eq!(store.project.track("sine").unwrap().instrument.as_ref().unwrap().patch.as_deref(), Some("Low"));
+
+    // a preset file outside the library, by path; and errors that say what exists
+    std::fs::write(dir.join("mine.tsp"), "0.1 2").unwrap();
+    apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","patch":"mine.tsp"})).unwrap();
+    assert!((1758..=1762).contains(&cycles(&store.project).0));
+    let err = apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","patch":"brigh"})).unwrap_err();
+    assert!(err.contains("no patch") && err.contains("Bright/Up"), "{err}");
+    let err = apply(&mut store, json!({"cmd":"add_track","name":"S","patch":"Low"})).unwrap_err();
+    assert!(err.contains("built-in device"), "{err}");
+    std::fs::write(dir.join("broken.tsp"), "loud").unwrap();
+    let err = apply(&mut store, json!({"cmd":"set_device","device":"sine/test-sine","patch":"broken.tsp"})).unwrap_err();
+    assert!(err.contains("could not load"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

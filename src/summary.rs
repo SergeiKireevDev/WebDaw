@@ -45,6 +45,9 @@ pub fn project_summary(p: &Project) -> String {
             if let Some(k) = &d.sample {
                 extra.push_str(&format!(" sample={k}"));
             }
+            if let Some(k) = &d.patch {
+                extra.push_str(&format!(" patch=\"{k}\""));
+            }
             if !d.zones.is_empty() {
                 extra.push_str(&format!(" zones={}", d.zones.len()));
             }
@@ -92,10 +95,18 @@ fn note_range(c: &Clip) -> String {
 /// Params that differ from the device's defaults, as "name=value, ...".
 fn changed_params(d: &Device) -> String {
     let Some(spec) = devices::spec(&d.kind) else { return String::new() };
+    // with a patch loaded, "changed" means changed since the patch
+    let patch = d.state.as_deref().map(crate::clap_host::patch_baseline);
+    let base = match &patch {
+        Some(None) => return "params as stored; the patch's own values are not on record".to_string(),
+        Some(Some(b)) => Some(b),
+        None => None,
+    };
     let mut out = vec![];
     for ps in &spec.params {
         if let Some(v) = d.params.get(ps.name) {
-            if (v - ps.default).abs() > 1e-9 {
+            let from = base.and_then(|b| b.get(ps.name).copied()).unwrap_or(ps.default);
+            if (v - from).abs() > 1e-9 {
                 out.push(format!("{}={}", ps.name, spec.display(ps.name, *v)));
             }
         }
@@ -130,6 +141,9 @@ pub fn device_text(d: &Device) -> String {
     }
     if let Some(k) = &d.sample {
         s.push_str(&format!("sample {k}\n"));
+    }
+    if let Some(k) = &d.patch {
+        s.push_str(&format!("patch {k}\n"));
     }
     for z in &d.zones {
         s.push_str(&format!("zone {} root {} keys {}..{} velocity {}..{}{}\n", z.path, crate::time::pitch_name(z.root), crate::time::pitch_name(z.lo), crate::time::pitch_name(z.hi), z.vel_lo, z.vel_hi, if z.gain_db != 0.0 { format!(" gain {} dB", fmt_num(z.gain_db)) } else { String::new() }));
@@ -195,6 +209,9 @@ pub fn describe(topic: &str) -> Result<String, String> {
         }
         return Ok(s);
     }
+    if let Some(rest) = topic.strip_prefix("patches:") {
+        return describe_patches(rest.trim());
+    }
     let kind = topic.strip_prefix("device:").unwrap_or(topic);
     if let Some(d) = devices::spec(kind) {
         let mut s = format!("{} [{}]\n{}\n\nparams:\n", d.kind, if d.instrument { "instrument" } else { "effect" }, d.desc);
@@ -207,6 +224,12 @@ pub fn describe(topic: &str) -> Result<String, String> {
             for (name, vals) in &d.presets {
                 let v: Vec<String> = vals.iter().map(|(k, x)| format!("{k}={}", d.display(k, *x))).collect();
                 s.push_str(&format!("  {} : {}\n", name, v.join(", ")));
+            }
+        }
+        if kind.starts_with("clap:") {
+            let n = crate::clap_host::presets(kind).len();
+            if n > 0 {
+                s.push_str(&format!("\npatches: {n} of the plugin's own presets can be loaded with \"patch\" on add_track, add_device or set_device. Browse them with describe \"patches:{kind}\".\n"));
             }
         }
         return Ok(s);
@@ -223,7 +246,43 @@ pub fn describe(topic: &str) -> Result<String, String> {
     all.extend(devices::kinds().iter().map(|k| format!("device:{k}")));
     all.extend(["overview", "commands", "devices"].iter().map(|s| s.to_string()));
     let hint = suggest(topic, all.iter()).map(|s| format!("; did you mean \"{s}\"")).unwrap_or_default();
-    Err(format!("no topic \"{topic}\"{hint}. Topics: overview, commands, devices, a command name, or device:<kind>"))
+    Err(format!("no topic \"{topic}\"{hint}. Topics: overview, commands, devices, a command name, device:<kind>, or patches:<clap kind>"))
+}
+
+/// `describe patches:<kind>` lists a plugin's patch folders; with words after the kind it
+/// lists the patches whose name contains all of them.
+fn describe_patches(rest: &str) -> Result<String, String> {
+    let (kind, query) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if devices::spec(kind).is_none() || !kind.starts_with("clap:") {
+        let kinds: Vec<&str> = devices::kinds().into_iter().filter(|k| k.starts_with("clap:")).collect();
+        return Err(format!("patches belong to CLAP plugins; \"{kind}\" is not an installed one. Installed: {}", if kinds.is_empty() { "(none)".to_string() } else { kinds.join(", ") }));
+    }
+    let all = crate::clap_host::presets(kind);
+    if all.is_empty() {
+        return Ok(format!("{kind} has no patch library on this machine. \"patch\" still accepts a path to one of its preset files.\n"));
+    }
+    const SHOWN: usize = 150;
+    let query = query.trim();
+    if query.is_empty() {
+        let mut folders: std::collections::BTreeMap<&str, usize> = Default::default();
+        for p in all.iter() {
+            *folders.entry(p.name.rsplit_once('/').map(|x| x.0).unwrap_or("(top level)")).or_default() += 1;
+        }
+        let mut s = format!("{kind}: {} patches in {} folders. Search with describe \"patches:{kind} <words>\" (a folder name works as a word); load with {{\"cmd\":\"set_device\",\"device\":\"<id>\",\"patch\":\"<name>\"}}.\n\n", all.len(), folders.len());
+        for (f, n) in folders {
+            s.push_str(&format!("  {f} ({n})\n"));
+        }
+        return Ok(s);
+    }
+    let hits = crate::clap_host::search_presets(kind, query);
+    if hits.is_empty() {
+        return Ok(format!("no {kind} patch name contains \"{query}\". describe \"patches:{kind}\" lists the folders.\n"));
+    }
+    let mut s = format!("{} of {} patches match \"{query}\"{}:\n", hits.len(), all.len(), if hits.len() > SHOWN { format!(", first {SHOWN} shown; add a word to narrow it") } else { String::new() });
+    for h in hits.iter().take(SHOWN) {
+        s.push_str(&format!("  {h}\n"));
+    }
+    Ok(s)
 }
 
 pub const OVERVIEW: &str = r#"Web DAW - a server-side digital audio workstation driven by commands.
@@ -245,6 +304,8 @@ set_clip muted silences one piece, which is how takes are comped.
 
 Plugins: CLAP plugins found in $CLAP_PATH, ~/.clap, /usr/lib/clap or <project>/plugins appear
 as device kinds "clap:<plugin id>" with their parameters; use them like built-in devices.
+A plugin's own presets are its patches: describe "patches:<kind>" browses them and "patch" on
+add_track, add_device or set_device loads one (the whole sound; params then adjust it).
 
 Workflow: get_project -> apply a batch of commands (one undo step; all or nothing) ->
 render and analyze to hear the result -> adjust. Use dry_run to validate a batch first.

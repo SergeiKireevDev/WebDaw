@@ -19,6 +19,12 @@ pub trait Effect: Send + Sync {
         0
     }
     fn reset(&mut self) {}
+    /// Restore a saved plugin state (a patch). Called once, before any params are set.
+    fn set_state(&mut self, _state: &[u8]) {}
+    /// Gain reduction in dB (>= 0) over the last processed block, for dynamics devices.
+    fn gain_reduction(&self) -> Option<f64> {
+        None
+    }
 }
 
 pub fn create_effect(kind: &str, sr: f64) -> Option<Box<dyn Effect>> {
@@ -50,9 +56,17 @@ pub struct Eq {
     mid1: (f64, f64, f64),
     mid2: (f64, f64, f64),
     high: (f64, f64),
-    bands: [[Biquad; 2]; 6],
+    /// Index into EQ_SLOPE_Q: 12, 24, 36 or 48 dB/octave.
+    hp_slope: usize,
+    lp_slope: usize,
+    /// 0..4 high-pass sections, 4 low shelf, 5 and 6 peaks, 7 high shelf, 8..12 low-pass sections.
+    bands: [[Biquad; 2]; 12],
+    active: [bool; 12],
     dirty: bool,
 }
+
+/// Q of each second-order section of a Butterworth filter, for 12, 24, 36 and 48 dB/octave.
+pub const EQ_SLOPE_Q: [&[f64]; 4] = [&[0.7071], &[0.5412, 1.3066], &[0.5176, 0.7071, 1.9319], &[0.5098, 0.6013, 0.9, 2.5629]];
 
 impl Eq {
     fn new(sr: f64) -> Eq {
@@ -64,28 +78,40 @@ impl Eq {
             mid1: (400.0, 0.0, 1.0),
             mid2: (2500.0, 0.0, 1.0),
             high: (8000.0, 0.0),
-            bands: [[Biquad::default(); 2]; 6],
+            hp_slope: 0,
+            lp_slope: 0,
+            bands: [[Biquad::default(); 2]; 12],
+            active: [false; 12],
             dirty: true,
         }
     }
 
     fn update(&mut self) {
         let sr = self.sr;
+        let hp_q: &[f64] = if self.hp_freq > 10.0 { EQ_SLOPE_Q[self.hp_slope.min(3)] } else { &[] };
+        let lp_q: &[f64] = if self.lp_freq < 21000.0 && self.lp_freq < sr * 0.45 { EQ_SLOPE_Q[self.lp_slope.min(3)] } else { &[] };
+        for i in 0..4 {
+            self.active[i] = i < hp_q.len();
+            self.active[8 + i] = i < lp_q.len();
+        }
+        for i in 4..8 {
+            self.active[i] = true;
+        }
         for ch in 0..2 {
-            if self.hp_freq > 10.0 {
-                self.bands[0][ch].highpass(self.hp_freq, 0.707, sr);
-            } else {
-                self.bands[0][ch].identity();
+            for i in 0..4 {
+                match hp_q.get(i) {
+                    Some(q) => self.bands[i][ch].highpass(self.hp_freq, *q, sr),
+                    None => self.bands[i][ch].identity(),
+                }
+                match lp_q.get(i) {
+                    Some(q) => self.bands[8 + i][ch].lowpass(self.lp_freq, *q, sr),
+                    None => self.bands[8 + i][ch].identity(),
+                }
             }
-            self.bands[1][ch].low_shelf(self.low.0, self.low.1, sr);
-            self.bands[2][ch].peak(self.mid1.0, self.mid1.2, self.mid1.1, sr);
-            self.bands[3][ch].peak(self.mid2.0, self.mid2.2, self.mid2.1, sr);
-            self.bands[4][ch].high_shelf(self.high.0, self.high.1, sr);
-            if self.lp_freq < 21000.0 && self.lp_freq < sr * 0.45 {
-                self.bands[5][ch].lowpass(self.lp_freq, 0.707, sr);
-            } else {
-                self.bands[5][ch].identity();
-            }
+            self.bands[4][ch].low_shelf(self.low.0, self.low.1, sr);
+            self.bands[5][ch].peak(self.mid1.0, self.mid1.2, self.mid1.1, sr);
+            self.bands[6][ch].peak(self.mid2.0, self.mid2.2, self.mid2.1, sr);
+            self.bands[7][ch].high_shelf(self.high.0, self.high.1, sr);
         }
         self.dirty = false;
     }
@@ -106,6 +132,8 @@ impl Effect for Eq {
             "mid2_q" => self.mid2.2 = v,
             "high_freq" => self.high.0 = v,
             "high_gain" => self.high.1 = v,
+            "hp_slope" => self.hp_slope = (v.round().max(0.0) as usize).min(3),
+            "lp_slope" => self.lp_slope = (v.round().max(0.0) as usize).min(3),
             _ => return,
         }
         self.dirty = true;
@@ -118,8 +146,12 @@ impl Effect for Eq {
         for f in buf.iter_mut() {
             for ch in 0..2 {
                 let mut x = f[ch];
-                for b in self.bands.iter_mut() {
-                    x = b[ch].tick(x);
+                // unused high-pass and low-pass sections pass the signal unchanged and hold no
+                // state, so they are skipped
+                for (b, on) in self.bands.iter_mut().zip(self.active.iter()) {
+                    if *on {
+                        x = b[ch].tick(x);
+                    }
                 }
                 f[ch] = x;
             }
@@ -146,11 +178,13 @@ pub struct Compressor {
     makeup: f64,
     mix: f64,
     env_db: f64,
+    /// Largest gain reduction in the last block, for the meter.
+    gr_block: f64,
 }
 
 impl Compressor {
     fn new(sr: f64) -> Compressor {
-        Compressor { sr, threshold: -18.0, ratio: 4.0, attack: 10.0, release: 120.0, knee: 6.0, makeup: 0.0, mix: 1.0, env_db: 0.0 }
+        Compressor { sr, threshold: -18.0, ratio: 4.0, attack: 10.0, release: 120.0, knee: 6.0, makeup: 0.0, mix: 1.0, env_db: 0.0, gr_block: 0.0 }
     }
 }
 
@@ -174,6 +208,7 @@ impl Effect for Compressor {
         let makeup = db_to_gain(self.makeup);
         let slope = 1.0 - 1.0 / self.ratio;
         let knee = self.knee.max(0.0);
+        self.gr_block = 0.0;
         for (i, f) in buf.iter_mut().enumerate() {
             let k = match ctx.key {
                 Some(key) if i < key.len() => key[i],
@@ -192,6 +227,7 @@ impl Effect for Compressor {
             };
             let c = if gr > self.env_db { att } else { rel };
             self.env_db = gr + (self.env_db - gr) * c;
+            self.gr_block = self.gr_block.max(self.env_db);
             let g = db_to_gain(-self.env_db) * makeup;
             f[0] = f[0] * (1.0 - self.mix) + f[0] * g * self.mix;
             f[1] = f[1] * (1.0 - self.mix) + f[1] * g * self.mix;
@@ -200,6 +236,10 @@ impl Effect for Compressor {
 
     fn reset(&mut self) {
         self.env_db = 0.0;
+    }
+
+    fn gain_reduction(&self) -> Option<f64> {
+        Some(self.gr_block)
     }
 }
 
@@ -722,6 +762,10 @@ impl Effect for Limiter {
 
     fn latency(&self) -> usize {
         self.look - 1
+    }
+
+    fn gain_reduction(&self) -> Option<f64> {
+        Some(self.reduction_db)
     }
 }
 

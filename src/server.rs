@@ -41,6 +41,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/image", get(get_image))
         .route("/upload", post(post_upload))
         .route("/peaks", get(get_peaks))
+        .route("/webhook", get(get_webhook).post(post_webhook))
+        .route("/comment", post(post_comment))
+        .route("/comments", get(get_comments))
+        .route("/comment/:id/reaction", post(post_reaction))
         .route("/tool/:name", post(post_tool))
         .route("/ws", get(ws_upgrade));
     let protected = Router::new()
@@ -50,9 +54,17 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn_with_state(app.clone(), auth));
     Router::new()
         .merge(protected)
+        // not behind the token: each comment's own key is what lets its receiver react
+        .route("/hooks/comment/:id/reaction", post(post_reaction_keyed))
         .route("/llms.txt", get(llms_txt))
         .route("/openapi.json", get(openapi))
         .fallback_service(ServeDir::new(app.web_dir.clone()))
+        // Without this a browser keeps using its copy of app.js after the file changes: files
+        // served with only Last-Modified are cached heuristically, and a reload does not re-check them.
+        .layer(middleware::map_response(|mut res: axum::response::Response| async move {
+            res.headers_mut().entry(axum::http::header::CACHE_CONTROL).or_insert(axum::http::HeaderValue::from_static("no-cache"));
+            res
+        }))
         .layer(DefaultBodyLimit::max(1024 * 1024 * 1024))
         .with_state(app)
 }
@@ -324,6 +336,181 @@ async fn get_peaks(State(app): S, Query(q): Query<HashMap<String, String>>) -> R
     }
 }
 
+// ---------------------------------------------------------------- comments
+
+async fn get_webhook(State(app): S) -> Response {
+    Json(json!({"url": app.webhook.lock().unwrap().clone()})).into_response()
+}
+
+/// Set where comments go: POST /api/webhook {"url": "https://…"}; an empty url turns them off.
+async fn post_webhook(State(app): S, Json(body): Json<Value>) -> Response {
+    match app.set_webhook(body.get("url").and_then(|v| v.as_str()).unwrap_or("")) {
+        Ok(url) => Json(json!({"url": url})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// Comment on something in the project: POST /api/comment {"text", "target", "context", "source"}.
+/// The comment is posted to the configured webhook as
+/// {"event": "comment", "id", "text", "author", "time", "project", "target", "context", "source"}
+/// and this request succeeds only if the webhook accepted it. `project` identifies the song
+/// (name, folder, revision); `target` is what the comment is about and
+/// `context` what was selected at the time, both as the client describes them.
+/// A delivered comment is kept beside the project (`.comments.json`) for GET /api/comments,
+/// and open clients are told of it.
+async fn post_comment(State(app): S, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let actor = actor_of(&headers, Some(&body), "human");
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return bad("a comment needs \"text\"");
+    }
+    if text.chars().count() > 4000 {
+        return bad("a comment can be at most 4000 characters");
+    }
+    let part = |k: &str| body.get(k).filter(|v| v.is_object()).cloned().unwrap_or(Value::Null);
+    let (target, context) = (part("target"), part("context"));
+    if target.to_string().len() + context.to_string().len() > 64 * 1024 {
+        return bad("the comment's target and context are too large (64 kB at most)");
+    }
+    let Some(url) = app.webhook.lock().unwrap().clone() else {
+        return bad("no webhook address is configured, so the comment has nowhere to go. Set one with POST /api/webhook {\"url\": \"https://…\"}, `daw serve --webhook URL` or $DAW_WEBHOOK.");
+    };
+    let project = app.project();
+    // enough to find the project and the state the comment was made on; the receiver reads the rest itself
+    let meta = json!({"name": project.name, "folder": app.dir.file_name().map(|n| n.to_string_lossy().to_string()), "revision": project.revision});
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    // unique across restarts too, so a late reaction cannot land on another comment
+    let id = format!("c{:x}-{}", now.as_millis(), NEXT.fetch_add(1, Ordering::Relaxed));
+    // The receiver reacts with this address and key, so it never needs the server's own token.
+    let key = random_key();
+    let react_url = format!("{}/hooks/comment/{id}/reaction", app.local_url.lock().unwrap());
+    let payload = json!({
+        "event": "comment",
+        "id": id,
+        "reaction": {"url": react_url, "key": key},
+        "text": text,
+        "author": actor,
+        "time": now.as_secs(),
+        "project": meta,
+        "target": target,
+        "context": context,
+        "source": body.get("source").and_then(|v| v.as_str()).map(|s| s.chars().take(200).collect::<String>()),
+    });
+    // Remembered before it is sent: the receiver may react while it is still answering the webhook.
+    {
+        let mut list = app.comments.lock().unwrap();
+        if list.len() >= COMMENTS_KEPT {
+            list.remove(0);
+        }
+        list.push(json!({"id": id, "text": text, "author": actor, "time": now.as_secs(), "revision": project.revision, "target": target, "context": context, "reaction": null, "key": key}));
+    }
+    let sent = tokio::task::spawn_blocking(move || deliver(&url, &payload)).await;
+    if matches!(sent, Ok(Ok(_))) {
+        // as it is now: the receiver may have reacted already
+        let comment = app.comments.lock().unwrap().iter().find(|c| c["id"] == id.as_str()).map(without_key);
+        if let Some(c) = comment {
+            app.emit(json!({"type": "comment", "comment": c}));
+        }
+    } else {
+        app.comments.lock().unwrap().retain(|c| c["id"] != id.as_str());
+    }
+    // also after a failure: a reaction that came in meanwhile may have saved the comment
+    app.save_comments();
+    match sent {
+        Ok(Ok(status)) => Json(json!({"delivered": true, "status": status, "id": id})).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// How many comments are kept, in memory and in the project's `.comments.json`: the latest ones.
+const COMMENTS_KEPT: usize = 200;
+const REACTIONS: [&str; 2] = ["eyes", "cleared"];
+
+/// The project's latest comments, oldest first, each with its target, the context it was made
+/// in and its current reaction.
+async fn get_comments(State(app): S) -> Response {
+    Json(json!({"comments": app.comments.lock().unwrap().iter().map(without_key).collect::<Vec<_>>()})).into_response()
+}
+
+/// A comment as clients see it: the reaction key is for the webhook's receiver only.
+fn without_key(c: &Value) -> Value {
+    let mut c = c.clone();
+    if let Some(o) = c.as_object_mut() {
+        o.remove("key");
+    }
+    c
+}
+
+/// 128 random bits as hex.
+fn random_key() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
+        // no random device: the hasher's per-process random seed, stirred with the clock
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// React to a comment: POST /api/comment/<id>/reaction {"reaction": "eyes" | "cleared", "actor"}.
+/// The id is the one in the webhook payload. A comment has one reaction at a time: "eyes" says
+/// someone is looking at it, "cleared" that it has been dealt with. Open clients are told at once.
+async fn post_reaction(State(app): S, AxPath(id): AxPath<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
+    let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    react(&app, &id, &body, &actor_of(&headers, Some(&body), "agent"), false)
+}
+
+/// The same for the webhook's receiver, which has no token: POST /hooks/comment/<id>/reaction
+/// {"reaction", "key", "actor"} with the address and key from the payload's "reaction".
+async fn post_reaction_keyed(State(app): S, AxPath(id): AxPath<String>, headers: HeaderMap, body: Option<Json<Value>>) -> Response {
+    let body = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    react(&app, &id, &body, &actor_of(&headers, Some(&body), "agent"), true)
+}
+
+fn react(app: &Arc<App>, id: &str, body: &Value, actor: &str, keyed: bool) -> Response {
+    let reaction = body.get("reaction").and_then(|v| v.as_str()).unwrap_or("");
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let comment = {
+        let mut list = app.comments.lock().unwrap();
+        let found = list.iter_mut().find(|c| c["id"] == id);
+        // without the token, an unknown comment and a wrong key look the same
+        if keyed && !found.as_ref().is_some_and(|c| token_ok(body.get("key").and_then(|k| k.as_str()).unwrap_or(""), c["key"].as_str().unwrap_or(""))) {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "unknown comment or wrong key: both come from the webhook payload's \"reaction\""}))).into_response();
+        }
+        let Some(c) = found else {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": format!("no comment \"{id}\": ids come from the webhook payload, and only the project's latest {COMMENTS_KEPT} comments can be reacted to")}))).into_response();
+        };
+        if !REACTIONS.contains(&reaction) {
+            return bad(format!("\"reaction\" must be one of: {}", REACTIONS.join(", ")));
+        }
+        c["reaction"] = json!({"reaction": reaction, "by": actor, "time": time});
+        without_key(c)
+    };
+    app.save_comments();
+    app.emit(json!({"type": "reaction", "comment": comment}));
+    Json(comment).into_response()
+}
+
+fn deliver(url: &str, payload: &Value) -> Result<u16, String> {
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)).build();
+    let sent = agent.post(url).set("Content-Type", "application/json").set("User-Agent", concat!("web-daw/", env!("CARGO_PKG_VERSION"))).send_string(&payload.to_string());
+    match sent {
+        Ok(r) => Ok(r.status()),
+        Err(ureq::Error::Status(code, r)) => {
+            let said: String = r.into_string().unwrap_or_default().trim().chars().take(200).collect();
+            Err(format!("the webhook refused the comment: HTTP {code}{}", if said.is_empty() { String::new() } else { format!(" ({said})") }))
+        }
+        Err(e) => Err(format!("the webhook could not be reached: {e}")),
+    }
+}
+
 async fn get_render_file(State(app): S, AxPath(path): AxPath<String>) -> Response {
     let Ok(rel) = safe_path(&path) else { return StatusCode::NOT_FOUND.into_response() };
     let full = app.dir.join("renders").join(&rel);
@@ -352,6 +539,8 @@ async fn ws_session(app: Arc<App>, socket: WebSocket) {
     let mut events = app.events.subscribe();
     let mut audio = app.audio.subscribe();
     let mut listening = false;
+    static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let hello = {
         let p = app.project();
         json!({"type": "hello", "revision": p.revision, "sample_rate": p.sample_rate})
@@ -396,6 +585,28 @@ async fn ws_session(app: Arc<App>, socket: WebSocket) {
                                 app.send(Ctl::Note { track: track.to_string(), pitch: pitch.min(127) as u8, vel, on });
                             }
                         }
+                        // which devices this client is looking at: {"type":"probe","devices":[{"id":"bass/eq","fft":true}]}
+                        Some("probe") => {
+                            let list: Vec<(String, bool)> = v
+                                .get("devices")
+                                .and_then(|d| d.as_array())
+                                .map(|a| a.iter().filter_map(|d| Some((d.get("id")?.as_str()?.to_string(), d.get("fft").and_then(|x| x.as_bool()).unwrap_or(false)))).take(32).collect())
+                                .unwrap_or_default();
+                            app.probe_owner.store(if list.is_empty() { 0 } else { session }, Ordering::Relaxed);
+                            app.send(Ctl::Probe(list));
+                        }
+                        // a control being dragged: heard at once, saved only when the client commits it
+                        // {"type":"param","device":"bass/eq","params":{"mid1_freq":900}}
+                        Some("param") => {
+                            let (Some(id), Some(params)) = (v.get("device").and_then(|x| x.as_str()), v.get("params").and_then(|x| x.as_object())) else { continue };
+                            let project = app.project();
+                            let Some(spec) = project.find_device(id).and_then(|(_, d)| devices::spec(&d.kind)) else { continue };
+                            for (name, value) in params {
+                                if let (Some(ps), Some(x)) = (spec.param(name), value.as_f64().filter(|x| x.is_finite())) {
+                                    app.send(Ctl::Param { device: id.to_string(), name: name.clone(), value: x.clamp(ps.min, ps.max) });
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -406,6 +617,9 @@ async fn ws_session(app: Arc<App>, socket: WebSocket) {
     }
     if listening {
         app.listeners.fetch_sub(1, Ordering::Relaxed);
+    }
+    if app.probe_owner.compare_exchange(session, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        app.send(Ctl::Probe(vec![]));
     }
 }
 
@@ -524,6 +738,10 @@ async fn openapi() -> Response {
     for (path, desc) in [("/api/project", "Full project as JSON"), ("/api/summary", "Compact text summary"), ("/api/read", "Text detail for ?id="), ("/api/describe", "Documentation for ?topic="), ("/api/history", "Edit history with actors"), ("/api/devices", "Device and command registry as JSON")] {
         paths.insert(path.to_string(), json!({"get": {"summary": desc, "responses": {"200": {"description": "ok"}}}}));
     }
+    paths.insert("/api/webhook".into(), json!({"get": {"summary": "Where comments are posted: {url}", "responses": {"200": {"description": "ok"}}}, "post": {"summary": "Set the comment webhook: {url}; an empty url turns comments off", "responses": {"200": {"description": "{url}"}, "400": {"description": "{error}"}}}}));
+    paths.insert("/api/comment".into(), json!({"post": {"summary": "Post a comment to the webhook: {text, target, context, actor}", "responses": {"200": {"description": "{delivered, status}"}, "400": {"description": "{error}"}, "502": {"description": "{error}: the webhook did not accept it"}}}}));
+    paths.insert("/api/comments".into(), json!({"get": {"summary": "The project's latest comments, each with its target, context and reaction", "responses": {"200": {"description": "{comments}"}}}}));
+    paths.insert("/api/comment/{id}/reaction".into(), json!({"post": {"summary": "React to a comment (id from the webhook payload): {reaction: \"eyes\" | \"cleared\", actor}", "responses": {"200": {"description": "the comment with its reaction"}, "400": {"description": "{error}"}, "404": {"description": "{error}: unknown comment"}}}}));
     paths.insert("/api/commands".into(), json!({"post": {"summary": "Apply a batch of commands: {commands, actor, label, dry_run, expected_revision}", "responses": {"200": {"description": "{revision, results}"}, "400": {"description": "{error, index}"}}}}));
     Json(json!({
         "openapi": "3.1.0",

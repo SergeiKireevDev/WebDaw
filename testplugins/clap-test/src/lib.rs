@@ -1,6 +1,10 @@
 //! Two tiny CLAP plugins used to test the DAW's plugin host against the real CLAP ABI:
 //!   dev.webdaw.test-gain  effect: gain, with a fixed 32-sample delay reported as latency
-//!   dev.webdaw.test-sine  instrument: one sine voice per held note
+//!   dev.webdaw.test-sine  instrument: one sine voice per held note. Like some real synths it
+//!                         declares a param default (0) that is not the value it starts with
+//!                         (0.5), and it has patches: preset files "<level> <octave>" with the
+//!                         extension .tsp in the folder named by $CLAP_TEST_PRESETS. The
+//!                         octave shift is not a param; only a patch or saved state sets it.
 //!   dev.webdaw.test-crash effect: passes audio through, and aborts the process when its
 //!                         "crash" parameter is above 0.5 (to test host crash isolation)
 #![allow(clippy::missing_safety_doc)]
@@ -11,12 +15,16 @@ use clap_sys::ext::audio_ports::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
+use clap_sys::ext::preset_load::*;
+use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
+use clap_sys::factory::preset_discovery::*;
 use clap_sys::host::clap_host;
 use clap_sys::plugin::*;
 use clap_sys::process::*;
+use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
 const GAIN_ID: &CStr = c"dev.webdaw.test-gain";
@@ -83,6 +91,8 @@ struct Instance {
     sr: f64,
     /// gain plugin: linear gain; sine plugin: output level
     value: f64,
+    /// sine plugin: octave shift, set only by a patch or a restored state
+    octave: i32,
     delay: [[f32; DELAY]; 2],
     delay_pos: usize,
     voices: Vec<Voice>,
@@ -179,7 +189,7 @@ unsafe extern "C" fn process(p: *const clap_plugin, proc_: *const clap_process) 
         if i.is_sine {
             let mut s = 0.0;
             for v in i.voices.iter_mut().filter(|v| v.on) {
-                let freq = 440.0 * 2f64.powf((v.key as f64 - 69.0) / 12.0);
+                let freq = 440.0 * 2f64.powf((v.key as f64 - 69.0) / 12.0 + i.octave as f64);
                 s += (v.phase * std::f64::consts::TAU).sin();
                 v.phase = (v.phase + freq / i.sr).fract();
             }
@@ -223,6 +233,12 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
     if id == CLAP_EXT_LATENCY && !i.is_sine && !i.is_crash {
         return &LATENCY as *const _ as *const c_void;
     }
+    if id == CLAP_EXT_STATE && i.is_sine {
+        return &STATE as *const _ as *const c_void;
+    }
+    if id == CLAP_EXT_PRESET_LOAD && i.is_sine {
+        return &PRESET_LOAD as *const _ as *const c_void;
+    }
     ptr::null()
 }
 
@@ -255,7 +271,7 @@ unsafe extern "C" fn params_get_info(p: *const clap_plugin, index: u32, info: *m
     write_str(&mut info.module, "");
     info.min_value = 0.0;
     info.max_value = if i.is_sine || i.is_crash { 1.0 } else { 4.0 };
-    info.default_value = if i.is_crash { 0.0 } else if i.is_sine { 0.5 } else { 1.0 };
+    info.default_value = if i.is_crash || i.is_sine { 0.0 } else { 1.0 };
     true
 }
 
@@ -356,6 +372,104 @@ unsafe extern "C" fn latency_get(_p: *const clap_plugin) -> u32 {
 
 static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
 
+// ---------------------------------------------------------- state and patches
+
+unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
+    let i = inst(p);
+    let mut bytes = i.value.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&i.octave.to_le_bytes());
+    ((*stream).write.unwrap())(stream, bytes.as_ptr() as *const c_void, bytes.len() as u64) == bytes.len() as i64
+}
+
+unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istream) -> bool {
+    let mut bytes = [0u8; 12];
+    let mut got = 0;
+    while got < bytes.len() {
+        let n = ((*stream).read.unwrap())(stream, bytes.as_mut_ptr().add(got) as *mut c_void, (bytes.len() - got) as u64);
+        if n <= 0 {
+            return false;
+        }
+        got += n as usize;
+    }
+    let i = inst(p);
+    i.value = f64::from_le_bytes(bytes[..8].try_into().unwrap());
+    i.octave = i32::from_le_bytes(bytes[8..].try_into().unwrap());
+    true
+}
+
+static STATE: clap_plugin_state = clap_plugin_state { save: Some(state_save), load: Some(state_load) };
+
+unsafe extern "C" fn preset_from_location(p: *const clap_plugin, kind: clap_preset_discovery_location_kind, location: *const c_char, _key: *const c_char) -> bool {
+    if kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE || location.is_null() {
+        return false;
+    }
+    let Some(text) = CStr::from_ptr(location).to_str().ok().and_then(|f| std::fs::read_to_string(f).ok()) else { return false };
+    let mut words = text.split_whitespace();
+    let (Some(level), Some(octave)) = (words.next().and_then(|w| w.parse::<f64>().ok()), words.next().and_then(|w| w.parse::<i32>().ok())) else { return false };
+    let i = inst(p);
+    i.value = level;
+    i.octave = octave;
+    true
+}
+
+static PRESET_LOAD: clap_plugin_preset_load = clap_plugin_preset_load { from_location: Some(preset_from_location) };
+
+static PROVIDER_DESC: Sync<clap_preset_discovery_provider_descriptor> = Sync(clap_preset_discovery_provider_descriptor { clap_version: CLAP_VERSION, id: c"dev.webdaw.test-presets".as_ptr(), name: c"Test Presets".as_ptr(), vendor: c"Web DAW".as_ptr() });
+
+struct Provider {
+    provider: clap_preset_discovery_provider,
+    indexer: *const clap_preset_discovery_indexer,
+}
+
+unsafe extern "C" fn provider_init(p: *const clap_preset_discovery_provider) -> bool {
+    let indexer = (*((*p).provider_data as *const Provider)).indexer;
+    let filetype = clap_preset_discovery_filetype { name: c"Test sine preset".as_ptr(), description: c"".as_ptr(), file_extension: c"tsp".as_ptr() };
+    ((*indexer).declare_filetype.unwrap())(indexer, &filetype);
+    if let Some(dir) = std::env::var_os("CLAP_TEST_PRESETS").and_then(|d| CString::new(d.into_encoded_bytes()).ok()) {
+        let location = clap_preset_discovery_location { flags: CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT, name: c"Factory".as_ptr(), kind: CLAP_PRESET_DISCOVERY_LOCATION_FILE, location: dir.as_ptr() };
+        ((*indexer).declare_location.unwrap())(indexer, &location);
+    }
+    true
+}
+
+unsafe extern "C" fn provider_destroy(p: *const clap_preset_discovery_provider) {
+    drop(Box::from_raw((*p).provider_data as *mut Provider));
+}
+
+unsafe extern "C" fn provider_metadata(_p: *const clap_preset_discovery_provider, _kind: clap_preset_discovery_location_kind, _location: *const c_char, _r: *const clap_preset_discovery_metadata_receiver) -> bool {
+    false
+}
+
+unsafe extern "C" fn provider_extension(_p: *const clap_preset_discovery_provider, _id: *const c_char) -> *const c_void {
+    ptr::null()
+}
+
+unsafe extern "C" fn discovery_count(_f: *const clap_preset_discovery_factory) -> u32 {
+    1
+}
+
+unsafe extern "C" fn discovery_descriptor(_f: *const clap_preset_discovery_factory, index: u32) -> *const clap_preset_discovery_provider_descriptor {
+    if index == 0 {
+        &PROVIDER_DESC.0
+    } else {
+        ptr::null()
+    }
+}
+
+unsafe extern "C" fn discovery_create(_f: *const clap_preset_discovery_factory, indexer: *const clap_preset_discovery_indexer, id: *const c_char) -> *const clap_preset_discovery_provider {
+    if CStr::from_ptr(id) != CStr::from_ptr(PROVIDER_DESC.0.id) {
+        return ptr::null();
+    }
+    let raw = Box::into_raw(Box::new(Provider {
+        provider: clap_preset_discovery_provider { desc: &PROVIDER_DESC.0, provider_data: ptr::null_mut(), init: Some(provider_init), destroy: Some(provider_destroy), get_metadata: Some(provider_metadata), get_extension: Some(provider_extension) },
+        indexer,
+    }));
+    (*raw).provider.provider_data = raw as *mut c_void;
+    &(*raw).provider
+}
+
+static DISCOVERY: clap_preset_discovery_factory = clap_preset_discovery_factory { count: Some(discovery_count), get_descriptor: Some(discovery_descriptor), create: Some(discovery_create) };
+
 // ------------------------------------------------------------------ factory
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
@@ -402,6 +516,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, _host: *cons
         is_crash,
         sr: 48000.0,
         value: if is_crash { 0.0 } else if is_sine { 0.5 } else { 1.0 },
+        octave: 0,
         delay: [[0.0; DELAY]; 2],
         delay_pos: 0,
         voices: Vec::with_capacity(32),
@@ -426,6 +541,8 @@ unsafe extern "C" fn entry_deinit() {}
 unsafe extern "C" fn entry_get_factory(id: *const c_char) -> *const c_void {
     if CStr::from_ptr(id) == CLAP_PLUGIN_FACTORY_ID {
         &FACTORY as *const _ as *const c_void
+    } else if CStr::from_ptr(id) == CLAP_PRESET_DISCOVERY_FACTORY_ID {
+        &DISCOVERY as *const _ as *const c_void
     } else {
         ptr::null()
     }
