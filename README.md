@@ -1,5 +1,33 @@
 # Web DAW
 
+This is a clean-room DAW (Digital audio workstation) implementation for Linux (so it is agentic and headless-friendly).
+
+It currently has a built-in sampler and supports Surge-XT (an open-source and powerful Linux-compatible synth).
+
+Advantages over a classical DAW:
+- Agentic-friendly (agent can control headlessly, or user can comment directly in the interface for the agent to execute changes)
+- Multiplayer-friendly with host/client setup (host renders and multiple web clients can edit)
+
+Current limitations:
+- Lack of supported VSTs (stock filters and effects are implemented, but commercial ones are mostly not supported on Linux)
+- UI is mostly in development and probably many features are still missing (happily accepting contributions though!)
+
+![Arrangement and mixer](docs/screenshots/mixer.png)
+
+![Device panels: sampler, saturator, EQ](docs/screenshots/devices.png)
+
+![Piano roll](docs/screenshots/piano-roll.png)
+
+---
+
+> **SLOP Disclaimer:** everything above the line was written by a human. Everything below it
+> was written by an AI agent (Claude) while building the project. It is kept accurate to the
+> code as far as we know, but read it with that in mind.
+
+---
+
+## Overview
+
 A digital audio workstation that runs as a server. People use it in the browser; agents use
 it through MCP, REST or the command line. Both go through the same command bus, so anything
 one can do the other can do, and every change is one undoable, attributed step.
@@ -13,8 +41,17 @@ cargo build --release
 ./target/release/daw serve --project projects/neon-drive --port 7890
 ```
 
-The server prints the address and an access token (also stored in `<project>/.token`).
-Open `http://127.0.0.1:7890/?token=<token>`, press play.
+A project folder that does not exist yet is created empty. The server prints the address and
+an access token (also stored in `<project>/.token`). Open
+`http://127.0.0.1:7890/?token=<token>`. To get a song to play, let the example compose one
+through the agent tools:
+
+```sh
+python3 examples/neon_drive.py --url http://127.0.0.1:7890 --project projects/neon-drive
+```
+
+`projects/` and `assets/` are ignored by git: songs, samples and renders stay local. The other
+scripts in `examples/` expect sample folders that are not in the repository.
 
 Render without a server:
 
