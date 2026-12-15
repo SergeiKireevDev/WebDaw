@@ -15,6 +15,20 @@ cd ..
 ./target/release/daw serve --project projects/neon-drive --web ui/dist
 ```
 
+## Test
+
+```sh
+npm run typecheck   # the app and the tests
+npm test            # every test, in headless Chromium
+npm run coverage    # the same, with a coverage report in coverage/ (fails under 85%)
+```
+
+The tests run in a real browser (Vitest browser mode with Playwright), because most of the
+interface is canvases and pointer gestures. `npx playwright install chromium` fetches the browser
+once. Each test talks to an in-memory stand-in for the server (`test/server.ts`): it answers the
+UI's requests from a fixture song (`test/fixtures.ts`), records the commands the UI sends, and
+plays the server's side of the WebSocket. CI runs all of this on every change under `ui/`.
+
 ## Develop
 
 ```sh

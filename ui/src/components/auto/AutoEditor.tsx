@@ -20,6 +20,8 @@ type Drag =
 
 // the points being edited: a copy of the lane, refreshed whenever the lane changes on the server
 const au = { key: '', points: [] as AutoPoint[], drag: null as Drag | null, h: 0 };
+// a right press on a point deletes it at once; the contextmenu event that follows must not open the lane's menu
+let lastRightDelete = 0;
 
 function ctxOf(G: number) {
   const s = get(); const t = track(s.sel.track); if (!t || !s.project) return null;
@@ -129,7 +131,7 @@ export function AutoEditor() {
         if (touches.size > 2) return;
       }
       const h = hit(e); if (!h) return;
-      if (e.button === 2 && h.point && e.pointerType !== 'touch') { e.preventDefault(); au.points.splice(au.points.indexOf(h.point), 1); commit(G); draw(); return; }
+      if (e.button === 2 && h.point && e.pointerType !== 'touch') { e.preventDefault(); lastRightDelete = performance.now(); au.points.splice(au.points.indexOf(h.point), 1); commit(G); draw(); return; }
       if (e.button !== 0 || (!h.point && h.px < G)) return;
       cv.setPointerCapture(e.pointerId);
       if (h.point) { au.drag = { mode: 'point', pointer: e.pointerId, point: h.point, changed: false }; draw(); return; }
@@ -202,6 +204,7 @@ export function AutoEditor() {
 
   // a right-click on a point deletes it at once (mouse); a long press on one offers to (touch)
   useCtx(cvRef, (e) => {
+    if (performance.now() - lastRightDelete < 700) return null;
     const h = hit(e); if (!h) return null;
     const c = h.c, label = `Automation of ${c.tg.name} on ${c.t.name}`;
     const target = { kind: 'automation', label, track: c.t.id, param: c.tg.id, points: au.points.length };

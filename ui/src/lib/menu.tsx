@@ -43,12 +43,17 @@ export function openMenuAt(x: number, y: number, m: MenuSpec) {
 const LONG_MS = 480, SLOP = 9;
 let pressing: { id: number; x: number; y: number; timer: number } | null = null;
 let fired = { id: -1, at: 0 };
+// What the browser still sends for the finger that opened a menu: its own contextmenu, emulated
+// mouse events and a click. Each is swallowed once, and only shortly after the press: a later
+// tap elsewhere must still work.
+const pending = { contextmenu: false, mouse: false, click: false };
+const owed = (k: keyof typeof pending) => { const due = pending[k] && performance.now() - fired.at < 900; pending[k] = false; return due; };
 export const longPressed = (pointerId: number) => fired.id === pointerId && performance.now() - fired.at < 5000;
 
 export function initMenus() {
   window.addEventListener('contextmenu', (e) => {
     // a long press already opened one (Android follows it with its own contextmenu event)
-    if (performance.now() - fired.at < 900) { e.preventDefault(); return; }
+    if (owed('contextmenu')) { e.preventDefault(); return; }
     const m = menuFor(e); if (!m) return;
     e.preventDefault();
     // from the keyboard (Menu key, Shift+F10) there is no pointer position: open beside the control
@@ -57,6 +62,8 @@ export function initMenus() {
     openMenuAt(keyed ? r.left + r.width / 2 : e.clientX, keyed ? r.bottom : e.clientY, m);
   }, true);
   window.addEventListener('pointerdown', (e) => {
+    // a new press is a new gesture: whatever the last long press still expected is not coming
+    Object.assign(pending, { contextmenu: false, mouse: false, click: false });
     if (e.pointerType !== 'touch') return;
     if (pressing) { clearTimeout(pressing.timer); pressing = null; return; } // a second finger: a pinch, not a press
     const ev: MenuEvent = { clientX: e.clientX, clientY: e.clientY, target: e.target, pointerType: 'touch' };
@@ -66,6 +73,7 @@ export function initMenus() {
         pressing = null;
         const m = menuFor(ev); if (!m) return;
         fired = { id: e.pointerId, at: performance.now() };
+        Object.assign(pending, { contextmenu: true, mouse: true, click: true });
         navigator.vibrate?.(12);
         openMenuAt(ev.clientX, ev.clientY, m);
       }, LONG_MS),
@@ -78,9 +86,12 @@ export function initMenus() {
   // lifting the finger after a long press must not close the menu it opened: cancelling the
   // touchend stops the emulated mousedown/click that would count as a press outside it
   window.addEventListener('touchend', (e) => { if (performance.now() - fired.at < 5000 && fired.id >= 0 && !(e.target as Element).closest?.('.ctx-menu')) { e.preventDefault(); fired.id = -2; } }, { capture: true, passive: false });
-  for (const t of ['mousedown', 'mouseup'] as const) window.addEventListener(t, (e) => { if (performance.now() - fired.at < 900 && !(e.target as Element).closest?.('.ctx-menu')) e.stopPropagation(); }, true);
+  for (const t of ['mousedown', 'mouseup'] as const) window.addEventListener(t, (e) => {
+    if (!pending.mouse || (e.target as Element).closest?.('.ctx-menu')) return;
+    if (owed('mouse')) { e.stopPropagation(); if (t === 'mousedown') pending.mouse = true; } // the mouseup still to come
+  }, true);
   // the click that ends a long press must not also act on what is under the finger
-  window.addEventListener('click', (e) => { if (performance.now() - fired.at < 900 && !(e.target as Element).closest?.('.ctx-menu')) { e.preventDefault(); e.stopPropagation(); } }, true);
+  window.addEventListener('click', (e) => { if (!(e.target as Element).closest?.('.ctx-menu') && owed('click')) { e.preventDefault(); e.stopPropagation(); } }, true);
 }
 
 /** Renders the open context menu. Mount once. */

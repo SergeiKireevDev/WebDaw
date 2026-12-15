@@ -131,8 +131,12 @@ export function wsSend(obj: unknown) {
 let audioStarting: Promise<void> | null = null;
 export function audioOn() {
   if (live.audio) return Promise.resolve();
-  if (audioStarting) return audioStarting;
-  audioStarting = (async () => {
+  // cleared once settled (not inside startAudio: when it fails at once, its own `finally` would
+  // run before the promise is stored here, leaving a stale one that blocks every later attempt)
+  if (!audioStarting) audioStarting = startAudio().finally(() => { audioStarting = null; });
+  return audioStarting;
+}
+async function startAudio() {
     try {
       const p = get().project; if (!p) return;
       const ctx = new AudioContext({ sampleRate: p.sample_rate, latencyHint: 'interactive' });
@@ -144,9 +148,6 @@ export function audioOn() {
       wsSend({ type: 'audio', on: true });
       set({ audioOn: true });
     } catch (e) { toast('Could not start audio: ' + errMsg(e), 'err'); }
-    finally { audioStarting = null; }
-  })();
-  return audioStarting;
 }
 export function audioOff() {
   if (!live.audio) return;
