@@ -1,0 +1,32 @@
+{
+  "name": "web-daw-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mantine/core": "^9.9.1",
+    "@mantine/hooks": "^9.9.1",
+    "@mantine/modals": "^9.9.1",
+    "@mantine/notifications": "^9.9.1",
+    "@mantine/spotlight": "^9.9.1",
+    "@tabler/icons-react": "^3.59.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "postcss": "^8.5.35",
+    "postcss-preset-mantine": "^1.18.0",
+    "postcss-simple-vars": "^7.0.1",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.3"
+  }
+}

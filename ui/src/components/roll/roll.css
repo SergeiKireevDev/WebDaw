@@ -1,0 +1,12 @@
+.roll { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.roll-bar { flex: none; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--bg2); min-height: 40px; }
+.roll-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46%; }
+.roll-ruler { flex: none; width: 100%; cursor: col-resize; }
+.roll-wrap { flex: 1; min-height: 0; overflow: auto; position: relative; overscroll-behavior: contain; }
+.clip-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; color: var(--dim); }
+.clip-panel { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px; }
+.clip-params { display: grid; grid-template-columns: 110px minmax(120px, 420px) 70px; gap: 14px 12px; align-items: center; margin: 12px 0; }
+[data-mobile] .clip-params { grid-template-columns: 1fr 64px; gap: 4px 10px; }
+[data-mobile] .clip-params .lab { grid-column: 1 / -1; margin-top: 8px; }
+[data-mobile] .clip-params .sl { grid-column: 1; }
+.clip-params .val { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--dim); text-align: right; }
