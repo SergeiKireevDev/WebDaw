@@ -1,0 +1,54 @@
+.mixer { --rows: 1; flex: 1; min-height: 0; display: flex; align-items: stretch; gap: 6px; padding: 10px; overflow-x: auto; overflow-y: hidden; }
+.strip { --tc: #6b717c; width: 128px; flex: none; min-height: 300px; display: flex; flex-direction: column; gap: 6px; background: var(--bg2); border: 1px solid var(--line); border-top: 3px solid var(--tc); border-radius: 8px; padding: 6px 8px 8px; cursor: pointer; user-select: none; }
+.strip.k-bus, .strip.k-master { background: #1d1939; }
+.strip.sel { background: var(--bg3); border-color: #5a5499; border-top-color: var(--tc); }
+.s-head { min-width: 0; }
+.s-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.s-kind { color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* with many buses the send rows give way and scroll (together) so the faders stay in view */
+.s-sends { --rowh: 23px; display: flex; flex-direction: column; gap: 3px; flex: 0 1 auto; height: calc(var(--rows) * var(--rowh) - 3px); min-height: calc(min(var(--rows), 3) * var(--rowh) - 3px); overflow-y: auto; scrollbar-width: thin; scrollbar-color: #3a3f49 transparent; }
+.snd { --bc: var(--cyan); position: relative; flex: none; height: 20px; display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0 5px; background: var(--deep); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; font-size: 11px; cursor: ew-resize; user-select: none; touch-action: pan-y; outline: none; }
+.snd i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--bc); opacity: .38; }
+.snd b { position: relative; font-weight: 500; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snd span { position: relative; flex: none; font: 10px ui-monospace, Menlo, monospace; color: var(--dim); }
+.snd.on { border-color: color-mix(in srgb, var(--bc) 55%, var(--line)); }
+.snd.on b, .snd.on span { color: var(--text); }
+.snd:hover { border-color: var(--bc); }
+.snd.drag, .snd:focus-visible { border-color: var(--text); }
+.snd.hl { box-shadow: 0 0 0 1px var(--bc), 0 0 8px var(--bc); border-color: var(--bc); }
+.snd.na { opacity: .4; cursor: not-allowed; }
+.snd.na:hover { border-color: var(--line); }
+.snd.self { cursor: help; border-style: dashed; border-color: color-mix(in srgb, var(--bc) 55%, var(--line)); background: none; }
+.snd.pan { --bc: var(--pink); }
+.snd.pan::after { content: ""; position: absolute; left: 50%; top: 3px; bottom: 3px; width: 1px; background: var(--line); }
+.snd.pan.auto b::after { content: " ●"; color: var(--pink); }
+.s-out { flex: none; width: 100%; }
+.s-out select { font-size: 11px; }
+div.s-out.fixed { display: flex; align-items: center; height: 22px; color: var(--dim); padding: 0 5px; font-size: 11px; }
+.s-out.hl select { border-color: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+.s-fader { flex: 1 0 84px; display: flex; justify-content: center; gap: 10px; }
+.fd { position: relative; width: 34px; cursor: ns-resize; touch-action: pan-x; outline: none; border-radius: 4px; }
+.fd:focus-visible { background: #1c1f25; }
+.fd .rail { position: absolute; left: 0; right: 0; top: 7px; bottom: 7px; }
+.fd .rail::before { content: ""; position: absolute; left: 15px; width: 4px; top: -3px; bottom: -3px; background: var(--deep); border: 1px solid var(--line); border-radius: 2px; }
+.fd .zero { position: absolute; left: 4px; right: 4px; height: 1px; background: #3a3f49; }
+.fd .cap { position: absolute; left: 5px; width: 24px; height: 12px; margin-bottom: -6px; border-radius: 3px; background: linear-gradient(#f4f5f7, #a9a5cf); box-shadow: 0 1px 3px #000a; border-bottom: 2px solid var(--tc); }
+.fd.drag .cap, .fd:hover .cap { background: #fff; }
+.mwrap { position: relative; width: 12px; flex: none; }
+.s-foot { display: flex; align-items: center; gap: 4px; flex: none; }
+.s-db { flex: 1; font: 11px ui-monospace, Menlo, monospace; color: var(--dim); white-space: nowrap; }
+.strip .mini { width: 22px; height: 18px; padding: 0; font-size: 10px; border-radius: 4px; background: var(--bg3); border: 1px solid var(--line); text-align: center; color: var(--text); }
+.strip .mini.m.on { background: var(--warn); color: #1a1406; border-color: var(--warn); }
+.strip .mini.s.on { background: var(--cyan); color: #06131a; border-color: var(--cyan); }
+.strip.add { width: 190px; border-top-width: 1px; border-style: dashed; background: none; cursor: default; align-items: flex-start; }
+
+/* phone: narrower strips, bigger touch targets */
+.mixer.compact { gap: 5px; padding: 6px; }
+.mixer.compact .strip { width: 104px; min-height: 0; padding: 5px 6px 6px; }
+.mixer.compact .s-sends { --rowh: 35px; }
+.mixer.compact .snd { height: 32px; font-size: 11px; }
+.mixer.compact .fd { width: 44px; }
+.mixer.compact .fd .rail::before { left: 20px; }
+.mixer.compact .fd .cap { left: 4px; width: 36px; height: 20px; margin-bottom: -10px; }
+.mixer.compact .strip .mini { width: 32px; height: 32px; font-size: 12px; }
+.mixer.compact .strip.add { width: 150px; }
