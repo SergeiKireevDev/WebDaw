@@ -9,6 +9,7 @@ import { get, onFrame, set, useDaw } from '../state/store';
 import { audioOff, audioOn, cmd, doRender, nowTick, redo, seek, setCommentsOpen, stop, toggleLoop, togglePlay, toggleRecord, undo } from '../state/actions';
 import { PPQ, meter } from '../lib/util';
 import { openHelp } from './Help';
+import { MonitorVolume } from './MonitorVolume';
 import './header.css';
 
 /** bar.beat.sixteenth and minutes:seconds of a tick. */
@@ -148,6 +149,7 @@ export function Header({ mobile }: { mobile: boolean }) {
               <Button leftSection={<IconArrowForwardUp size={16} />} disabled={!canRedo} onClick={redo}>Redo</Button>
               <Button leftSection={audio ? <IconHeadphones size={16} /> : <IconHeadphonesOff size={16} />} onClick={() => (audio ? audioOff() : audioOn())} color={audio ? 'accent' : undefined} variant={audio ? 'light' : 'default'}>{audio ? 'Audio on' : 'Audio off'}</Button>
             </Group>
+            <Stack gap={4}><Text className="label">Listening volume</Text><MonitorVolume wide /></Stack>
             <Divider />
             <Stack gap={4}>
               <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconMessages size={17} />} rightSection={openComments ? <Badge size="sm" circle color="accent">{openComments}</Badge> : null} onClick={() => { setMenu(false); setCommentsOpen(true); }}>Comments</Button>
@@ -173,6 +175,7 @@ export function Header({ mobile }: { mobile: boolean }) {
         </UnstyledButton>
         <Tooltip label="Gestures & shortcuts (?)"><ActionIcon size={30} onClick={openHelp} aria-label="Help"><IconHelp size={17} /></ActionIcon></Tooltip>
         {audioBtn}
+        <MonitorVolume />
         <Button size="xs" variant="light" color="accent" leftSection={<IconDownload size={14} />} onClick={doRender} title="Render the song to a WAV file">Export</Button>
       </div>
     </header>

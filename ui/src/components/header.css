@@ -36,3 +36,9 @@
 .conn { width: 7px; height: 7px; border-radius: 50%; background: var(--err); flex: none; display: inline-block; }
 .conn.ok { background: var(--ok); }
 @media (max-width: 1180px) { .search span, .hdr-side .mantine-Text-root[data-size="10px"] { display: none; } .lcd-cell { padding: 0 9px; } }
+
+/* listening volume */
+.monitor { margin: 0 4px 0 -2px; }
+.monitor[data-off] .mantine-Slider-root { opacity: .55; }
+.monitor.silent .mantine-ActionIcon-root { color: var(--faint); }
+@media (max-width: 1180px) { .hdr .monitor .mantine-Slider-root { width: 60px !important; } }

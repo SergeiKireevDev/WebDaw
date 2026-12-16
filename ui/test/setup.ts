@@ -22,11 +22,17 @@ for (const m of ['setPointerCapture', 'releasePointerCapture'] as const) {
 const realFetch = globalThis.fetch, RealWS = globalThis.WebSocket;
 
 class FakePort { onmessage: ((e: MessageEvent) => void) | null = null; posted: unknown[] = []; postMessage(m: unknown) { this.posted.push(m); } }
-class FakeNode { port = new FakePort(); connect() {} disconnect() {} }
+class FakeNode { port = new FakePort(); connected: unknown[] = []; connect<T>(n: T) { this.connected.push(n); return n; } disconnect() {} }
+export class FakeGain extends FakeNode {
+  gain = { value: 1, targets: [] as number[], setTargetAtTime(v: number) { this.targets.push(v); this.value = v; } };
+}
 export class FakeAudioContext {
   static last: FakeAudioContext | null = null;
   state = 'running'; sampleRate = 48000; outputLatency = 0.01; baseLatency = 0.005; destination = {};
   audioWorklet = { addModule: async () => {} };
+  currentTime = 0;
+  gains: FakeGain[] = [];
+  createGain() { const g = new FakeGain(); this.gains.push(g); return g; }
   closed = false;
   constructor() { FakeAudioContext.last = this; }
   resume() { return Promise.resolve(); }

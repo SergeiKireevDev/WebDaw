@@ -26,6 +26,9 @@ export interface DawState {
   view: View;
   connected: boolean;
   audioOn: boolean;
+  /** How loud the live audio plays in this browser, 0–100 (local to this listener, not part of the song). */
+  monitorVolume: number;
+  monitorMuted: boolean;
   recording: boolean;
   clipboard: ClipboardData | null;
   comments: Comment[];
@@ -42,6 +45,7 @@ export interface DawState {
 }
 
 const storedComments = localStorage.getItem('daw-comments') === 'open';
+const storedVolume = Number(localStorage.getItem('daw-monitor-volume') ?? 80);
 
 export const useDaw = create<DawState>(() => ({
   token: '', project: null, canUndo: false, canRedo: false, registry: null,
@@ -50,6 +54,8 @@ export const useDaw = create<DawState>(() => ({
   tab: 'mixer', mobileView: 'arrange', autoView: 'all', autoTarget: 'volume',
   view: { ppb: 22, scrollX: 0, free: false },
   connected: false, audioOn: false, recording: false,
+  monitorVolume: Number.isFinite(storedVolume) ? Math.max(0, Math.min(100, storedVolume)) : 80,
+  monitorMuted: localStorage.getItem('daw-monitor-muted') === '1',
   clipboard: null, comments: [], commentsOpen: storedComments, composing: null, login: null,
   mobile: false, headerW: 250, redraw: 0,
 }));
@@ -71,7 +77,7 @@ export const live = {
   transport: { tick: 0, at: 0 },
   meters: {} as Record<string, [number, number]>,
   ws: null as WebSocket | null,
-  audio: null as { ctx: AudioContext; node: AudioWorkletNode } | null,
+  audio: null as { ctx: AudioContext; node: AudioWorkletNode; gain?: GainNode } | null,
   peaks: {} as Record<string, { seconds: number; peaks: number[] } | 'loading'>,
   /** A control is being dragged: rebuilding the DOM under it would end the gesture. */
   sliderBusy: 0,

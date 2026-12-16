@@ -142,12 +142,39 @@ async function startAudio() {
       const ctx = new AudioContext({ sampleRate: p.sample_rate, latencyHint: 'interactive' });
       await ctx.audioWorklet.addModule(new URL('worklet.js', location.href).href);
       const node = new AudioWorkletNode(ctx, 'stream-player', { numberOfInputs: 0, outputChannelCount: [2] });
-      node.connect(ctx.destination);
+      // the listening volume sits between the stream and the speakers
+      const gain = ctx.createGain();
+      gain.gain.value = monitorGain();
+      node.connect(gain).connect(ctx.destination);
       if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
-      live.audio = { ctx, node };
+      live.audio = { ctx, node, gain };
       wsSend({ type: 'audio', on: true });
       set({ audioOn: true });
     } catch (e) { toast('Could not start audio: ' + errMsg(e), 'err'); }
+}
+/** Gain for the listening volume: a squared curve, so the slider feels even to the ear (100 = unity). */
+export function monitorGain() {
+  const s = get();
+  return s.monitorMuted ? 0 : Math.pow(s.monitorVolume / 100, 2);
+}
+function applyMonitorGain() {
+  const a = live.audio; if (!a?.gain) return;
+  // a short ramp instead of a jump, so moving the slider does not click
+  a.gain.gain.setTargetAtTime(monitorGain(), a.ctx.currentTime, 0.015);
+}
+/** Set how loud the live audio plays in this browser (0–100). Moving it up unmutes. */
+export function setMonitorVolume(v: number) {
+  const volume = Math.round(Math.max(0, Math.min(100, v)));
+  set({ monitorVolume: volume, monitorMuted: false });
+  localStorage.setItem('daw-monitor-volume', String(volume));
+  localStorage.setItem('daw-monitor-muted', '0');
+  applyMonitorGain();
+}
+export function toggleMonitorMute() {
+  const muted = !get().monitorMuted;
+  set({ monitorMuted: muted });
+  localStorage.setItem('daw-monitor-muted', muted ? '1' : '0');
+  applyMonitorGain();
 }
 export function audioOff() {
   if (!live.audio) return;
