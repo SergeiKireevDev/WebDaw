@@ -223,6 +223,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "bytes",
  "clap-sys",
  "futures-util",
  "libloading",

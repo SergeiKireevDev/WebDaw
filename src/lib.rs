@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod api;
 pub mod app;
 pub mod clap_host;
 pub mod commands;
