@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import * as A from '../src/state/actions';
 import { get, live, nkey, onProbe, onReconnect, set } from '../src/state/store';
+import { levels, stepMeters, toDb } from '../src/lib/meters';
 import { notifications } from '@mantine/notifications';
 import { renderUI, loadSong, until } from './render';
 import { server } from './server';
@@ -73,9 +74,10 @@ describe('socket', () => {
     server.emit({ type: 'transport', playing: true, tick: 960, loop: [0, 3840], meters: { bass: [0.5, 0.25] } });
     expect(get().playing).toBe(true);
     expect(get().loop).toEqual([0, 3840]);
-    expect(live.meters.bass).toEqual([0.5, 0.25]);
     server.emit({ type: 'transport', playing: true, tick: 1000, meters: { bass: [0.1, 0.9] } });
-    expect(live.meters.bass).toEqual([0.5, 0.9]);
+    // the readings reach the meters once their audio is heard, the louder of the two per channel
+    stepMeters(performance.now() + 1000);
+    expect(levels.bass.db[0]).toBeCloseTo(toDb(0.5)); expect(levels.bass.db[1]).toBeCloseTo(toDb(0.9));
     expect(get().loop).toBeNull();
   });
   test('probe events reach the subscribers', () => {

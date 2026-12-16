@@ -1,10 +1,11 @@
 import { useEffect } from 'react';
 import { Box, Center, Loader, Splitter } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
-import { get, live, runFrame, set, useDaw } from './state/store';
+import { get, runFrame, set, useDaw } from './state/store';
 import { api, connect, fetchProject, NotAuthorised } from './state/actions';
 import { errMsg, toast } from './lib/ui';
 import { ContextMenuHost } from './lib/menu';
+import { stepMeters } from './lib/meters';
 import { PPQ, songEnd } from './lib/util';
 import { Header } from './components/Header';
 import { Arrangement } from './components/arrange/Arrangement';
@@ -36,8 +37,8 @@ async function boot() {
   set((s) => ({ view: { ...s.view, ppb: Math.max(6, Math.min(40, (w - 30) / (songEnd(p) / PPQ))) } }));
   connect();
   const frame = (now: number) => {
+    stepMeters(now);
     runFrame(now);
-    for (const m of Object.values(live.meters)) { m[0] *= 0.86; m[1] *= 0.86; }
     requestAnimationFrame(frame);
   };
   requestAnimationFrame(frame);

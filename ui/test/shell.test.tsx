@@ -14,6 +14,7 @@ import { openHelp } from '../src/components/Help';
 import { useShortcuts } from '../src/shortcuts';
 import * as A from '../src/state/actions';
 import { get, live, runFrame, set } from '../src/state/store';
+import { levels, pushMeters } from '../src/lib/meters';
 import { drag, key, loadSong, renderUI, tick, until } from './render';
 import { server } from './server';
 
@@ -30,8 +31,8 @@ describe('app', () => {
     await until(() => get().connected);
     expect(localStorage.getItem('daw-token')).toBe('from-url');
     expect(location.search).toBe('?x=1');
-    live.meters.bass = [1, 1];
-    await until(() => live.meters.bass[0] < 0.9); // meters decay every frame
+    pushMeters({ bass: [1, 1] });
+    await until(() => levels.bass && levels.bass.db[0] < -1); // the frame loop runs the meters: up, then falling
     await btn('Mixer');
     history.replaceState(null, '', location.pathname);
   });

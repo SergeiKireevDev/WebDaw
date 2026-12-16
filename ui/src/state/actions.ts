@@ -4,6 +4,7 @@ import { createElement as h, Fragment } from 'react';
 import type { Comment, CommentTarget, HistoryEntry, Note, Project, Tab, Track } from '../lib/types';
 import { PPQ, beats, meter, pitchName, posText, songEnd, trackKind } from '../lib/util';
 import { askText, confirm, errMsg, toast } from '../lib/ui';
+import { pushMeters } from '../lib/meters';
 import { emitProbe, emitReconnect, get, live, nkey, set } from './store';
 
 // ---------------------------------------------------------------- lookups
@@ -93,9 +94,7 @@ export function connect() {
     if (ev.type === 'transport') {
       const was = get().playing;
       live.transport = { tick: ev.tick, at: performance.now() };
-      for (const [id, v] of Object.entries(ev.meters || {}) as [string, [number, number]][]) {
-        const m = live.meters[id] || (live.meters[id] = [0, 0]); m[0] = Math.max(m[0], v[0]); m[1] = Math.max(m[1], v[1]);
-      }
+      pushMeters(ev.meters || {});
       const loop = ev.loop || null, cur = get().loop;
       if (was !== ev.playing || JSON.stringify(loop) !== JSON.stringify(cur)) set((s) => ({ playing: ev.playing, loop, view: was !== ev.playing ? { ...s.view, free: false } : s.view }));
       if (was && !ev.playing && rec.on && rec.frames) stopRecord();

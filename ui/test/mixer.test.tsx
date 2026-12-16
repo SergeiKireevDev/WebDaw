@@ -1,9 +1,10 @@
 // The mixer: one strip per track with sends, output, pan, fader and meter.
+import { pushMeters, stepMeters } from '../src/lib/meters';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { Mixer } from '../src/components/mixer/Mixer';
 import { Meter } from '../src/components/Meter';
-import { get, live, set } from '../src/state/store';
+import { get, live, runFrame, set } from '../src/state/store';
 import { isLog } from '../src/lib/params';
 import { at, contextMenu, drag, frames, key, loadSong, menuItem, pointer, renderUI, tick, until } from './render';
 import { server } from './server';
@@ -271,8 +272,7 @@ describe('sends', () => {
 describe('meters and parameter scales', () => {
   test('meters draw the levels the server streams', async () => {
     await mount();
-    live.meters.vox = [0.5, 1.2]; live.meters.bass = [0.9, 0.001];
-    await frames(3);
+    pushMeters({ vox: [0.5, 1.2], bass: [0.9, 0.001] }, performance.now() - 1000); stepMeters(); runFrame(performance.now());
     const cv = strip('vox').querySelector<HTMLCanvasElement>('.mwrap canvas')!;
     expect(cv.height).toBeGreaterThan(0);
     const px = cv.getContext('2d')!.getImageData(0, 0, cv.width, cv.height).data;
@@ -281,7 +281,7 @@ describe('meters and parameter scales', () => {
 
   test('a meter that is not laid out yet waits', async () => {
     await renderUI(<div style={{ display: 'none' }}><Meter id="x" /></div>);
-    live.meters.x = [1, 1]; await frames(2);
+    pushMeters({ x: [1, 1] }, performance.now() - 1000); stepMeters(); runFrame(performance.now()); await frames(2);
     await renderUI(<Meter id="y" width={10} style={{ height: 40 }} />);
     await frames(2);
   });

@@ -75,7 +75,6 @@ export interface RollLive {
 export const live = {
   /** Where the transport was at `at` (performance.now()); nowTick() extrapolates from it. */
   transport: { tick: 0, at: 0 },
-  meters: {} as Record<string, [number, number]>,
   ws: null as WebSocket | null,
   audio: null as { ctx: AudioContext; node: AudioWorkletNode; gain?: GainNode } | null,
   peaks: {} as Record<string, { seconds: number; peaks: number[] } | 'loading'>,

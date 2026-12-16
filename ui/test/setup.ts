@@ -10,6 +10,7 @@ import { modals } from '@mantine/modals';
 import { notifications } from '@mantine/notifications';
 import { live, useDaw } from '../src/state/store';
 import { installServer } from './server';
+import { resetMeters } from '../src/lib/meters';
 
 const initial = useDaw.getState();
 
@@ -46,7 +47,8 @@ beforeEach(() => {
   localStorage.clear();
   localStorage.setItem('daw-token', 'test-token');
   useDaw.setState({ ...initial, sel: { track: null, clip: null }, view: { ppb: 22, scrollX: 0, free: false }, comments: [] }, true);
-  Object.assign(live, { transport: { tick: 0, at: 0 }, meters: {}, ws: null, audio: null, peaks: {}, sliderBusy: 0, shift: false });
+  resetMeters();
+  Object.assign(live, { transport: { tick: 0, at: 0 }, ws: null, audio: null, peaks: {}, sliderBusy: 0, shift: false });
   Object.assign(live.roll, { ppb: 90, rowH: 15, grid: 240, lastLen: 240, notes: null, drag: null, sel: new Set(), selClip: null, hover: null, centered: null });
   (globalThis as any).AudioContext = FakeAudioContext;
   (globalThis as any).AudioWorkletNode = FakeWorkletNode;
