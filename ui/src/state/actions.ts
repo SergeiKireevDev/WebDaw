@@ -199,7 +199,13 @@ export function nowTick() {
   if (loop && tick >= loop[1]) tick = loop[0] + ((tick - loop[0]) % (loop[1] - loop[0]));
   return Math.max(0, tick);
 }
-export async function play() { await audioOn(); await api('/api/transport', { action: 'play' }).catch((e) => toast(errMsg(e), 'err')); }
+export async function play() {
+  await audioOn();
+  // at the end of the song (and not looping) the server would stop again at once: start from the top
+  const p = get().project;
+  if (p && !get().loop && nowTick() >= songEnd(p)) await seek(0);
+  await api('/api/transport', { action: 'play' }).catch((e) => toast(errMsg(e), 'err'));
+}
 export async function stop() { await api('/api/transport', { action: 'stop' }).catch((e) => toast(errMsg(e), 'err')); }
 export const togglePlay = () => (get().playing ? stop() : play());
 export async function seek(tick: number) {

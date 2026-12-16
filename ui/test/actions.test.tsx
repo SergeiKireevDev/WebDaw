@@ -193,6 +193,20 @@ describe('audio and transport', () => {
     server.failures['/api/transport'] = [500, 'busy']; await A.stop();
     await until(() => notes().filter((t) => t.includes('busy')).length === 2);
   });
+  test('play at the end of the song starts again from the top (unless looping)', async () => {
+    const end = 3840 * 8;
+    live.transport = { tick: end + 10, at: performance.now() };
+    await A.play();
+    const calls = server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body);
+    expect(calls.slice(-2)).toEqual([{ action: 'seek', position: 0 }, { action: 'play' }]);
+    // just before the end, and with a loop, it plays from where it is
+    live.transport = { tick: end - 960, at: performance.now() }; server.calls = [];
+    await A.play();
+    expect(server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
+    set({ loop: [0, 3840] }); live.transport = { tick: end + 10, at: performance.now() }; server.calls = [];
+    await A.play();
+    expect(server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
+  });
   test('nowTick runs ahead while playing and wraps in the loop', () => {
     set({ playing: true, loop: [0, 960] });
     live.transport = { tick: 900, at: performance.now() - 1000 };
