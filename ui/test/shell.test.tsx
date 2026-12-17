@@ -1,9 +1,8 @@
+import { modals } from '@mantine/modals';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { spotlight } from '@mantine/spotlight';
-import { App } from '../src/App';
 import { Header } from '../src/components/Header';
-import { Login } from '../src/components/Login';
 import { History } from '../src/components/History';
 import { Agents } from '../src/components/Agents';
 import { CommentsDrawer, CommentsSide } from '../src/components/Comments';
@@ -15,41 +14,13 @@ import { useShortcuts } from '../src/shortcuts';
 import * as A from '../src/state/actions';
 import { get, live, runFrame, set } from '../src/state/store';
 import { drag, key, loadSong, renderUI, tick, until } from './render';
-import { server } from './server';
+import { PID, server, SONG } from './server';
 
 const btn = (label: string | RegExp, root: ParentNode = document) => until(() => [...root.querySelectorAll<HTMLElement>('button, [role="button"], [role="tab"], [role="option"]')]
   .find((b) => (typeof label === 'string' ? (b.getAttribute('aria-label') === label || b.textContent?.trim() === label) : label.test(b.getAttribute('aria-label') || b.textContent || ''))));
 const notes = () => [...document.querySelectorAll('.mantine-Notification-root')].map((n) => n.textContent || '');
-const lastTransport = () => [...server.calls].reverse().find((c) => c.path === '/api/transport')?.body;
+const lastTransport = () => [...server.calls].reverse().find((c) => c.song === '/transport')?.body;
 function Shortcuts() { useShortcuts(); return null; }
-
-describe('app', () => {
-  test('boots, takes the token from the URL, and starts the frame loop', async () => {
-    history.replaceState(null, '', location.pathname + '?token=from-url&x=1');
-    await renderUI(<App />);
-    await until(() => get().connected);
-    expect(localStorage.getItem('daw-token')).toBe('from-url');
-    expect(location.search).toBe('?x=1');
-    live.meters.bass = [1, 1];
-    await until(() => live.meters.bass[0] < 0.9); // meters decay every frame
-    await btn('Mixer');
-    history.replaceState(null, '', location.pathname);
-  });
-});
-
-describe('login', () => {
-  test('asks for a token, stores it and reloads', async () => {
-    const reload = vi.fn();
-    await renderUI(<Login message="That token was not accepted." reload={reload} />);
-    expect(document.body.textContent).toContain('That token was not accepted.');
-    const input = document.querySelector<HTMLInputElement>('input')!;
-    (await btn('Connect')).click(); expect(reload).not.toHaveBeenCalled(); // nothing typed yet
-    await userEvent.fill(input, '  secret  ');
-    (await btn('Connect')).click();
-    expect(localStorage.getItem('daw-token')).toBe('secret');
-    expect(reload).toHaveBeenCalledOnce();
-  });
-});
 
 describe('header', () => {
   beforeEach(async () => { await loadSong({ socket: true }); });
@@ -60,17 +31,25 @@ describe('header', () => {
     (await btn('Stop')).click(); await until(() => lastTransport()?.action === 'stop');
     set({ playing: true, view: { ppb: 22, scrollX: 300, free: true } });
     (await btn('Pause')).click(); await until(() => lastTransport()?.action === 'stop');
-    (await btn('Back to the start')).click(); await until(() => lastTransport()?.action === 'seek');
-    expect(get().view.scrollX).toBe(0);
+    // no back-to-start button: Home does it
+    expect(document.querySelector('[aria-label="Back to the start"]')).toBeNull();
     (await btn('Loop')).click(); await until(() => get().loop);
     (await btn('Record')).click(); await until(() => notes().some((t) => t.includes('Select an audio track')));
-    (await btn('Undo')).click(); await until(() => server.calls.some((c) => c.path === '/api/undo'));
-    set({ canRedo: true }); (await btn('Redo')).click(); await until(() => server.calls.some((c) => c.path === '/api/redo'));
+    // editing and tools live in the "More" menu
+    const more = async (item: string) => { (await btn('More')).click(); (await btn(new RegExp('^' + item))).click(); };
+    await more('Undo'); await until(() => server.calls.some((c) => c.song === '/undo'));
+    set({ canRedo: true }); await more('Redo'); await until(() => server.calls.some((c) => c.song === '/redo'));
+    await more('Export to WAV'); await until(() => server.calls.some((c) => c.song === '/render'));
+    await more('Gestures & shortcuts'); await until(() => document.body.textContent!.includes('Press & hold'));
+    modals.closeAll(); await until(() => !document.querySelector('.mantine-Modal-content'));
+    // live audio is a switch in the headphones popover
     await until(() => get().audioOn); // Play turned live audio on
-    (await btn('Live audio')).click(); await until(() => !get().audioOn);
-    (await btn('Live audio')).click(); await until(() => get().audioOn);
-    (await btn(/Export/)).click(); await until(() => server.calls.some((c) => c.path === '/api/render'));
-    (await btn('Help')).click(); await until(() => document.body.textContent!.includes('Gestures & shortcuts'));
+    (await btn('Listening')).click();
+    const sw = await until(() => document.querySelector<HTMLInputElement>('input[type="checkbox"][role="switch"], .mantine-Switch-input'));
+    expect(sw.checked).toBe(true);
+    sw.click(); await until(() => !get().audioOn);
+    sw.click(); await until(() => get().audioOn);
+    expect(document.querySelector('.monitor')).not.toBeNull();
   });
 
   test('the display follows the playhead and edits tempo and length', async () => {
@@ -111,7 +90,7 @@ describe('header', () => {
 
   test('the actions button opens the palette', async () => {
     await renderUI(<><Header mobile={false} /><Palette /></>);
-    (await btn('Search actions')).click();
+    (await btn('More')).click(); (await btn(/^All actions/)).click();
     await until(() => document.querySelector('.mantine-Spotlight-content'));
   });
 
@@ -126,7 +105,7 @@ describe('header', () => {
     (await btn(/Audio on/)).click(); await until(() => !get().audioOn);
     (await btn(/Comments/)).click(); await until(() => get().commentsOpen);
     (await btn('Menu')).click(); (await btn('All actions')).click(); await until(() => document.querySelector('.mantine-Spotlight-content')); spotlight.close();
-    (await btn('Menu')).click(); (await btn('Export to WAV')).click(); await until(() => server.calls.some((c) => c.path === '/api/render'));
+    (await btn('Menu')).click(); (await btn('Export to WAV')).click(); await until(() => server.calls.some((c) => c.song === '/render'));
     (await btn('Menu')).click(); (await btn(/Gestures/)).click(); await until(() => document.body.textContent!.includes('Press & hold'));
   });
 
@@ -166,27 +145,30 @@ describe('history and agents', () => {
     await renderUI(<History />);
     await until(() => document.body.textContent!.includes('Set tempo'));
     expect(document.body.textContent).toContain('#7');
-    (await btn('Undo my last change')).click(); await until(() => server.calls.filter((c) => c.path === '/api/undo').length === 1);
-    (await btn('Undo latest change by anyone')).click(); await until(() => server.calls.filter((c) => c.path === '/api/undo').length === 2);
-    expect(server.calls.filter((c) => c.path === '/api/undo')[1].body.all).toBe(true);
+    (await btn('Undo my last change')).click(); await until(() => server.calls.filter((c) => c.song === '/undo').length === 1);
+    (await btn('Undo latest change by anyone')).click(); await until(() => server.calls.filter((c) => c.song === '/undo').length === 2);
+    expect(server.calls.filter((c) => c.song === '/undo')[1].body.all).toBe(true);
   });
   test('an empty history, and one that fails to load', async () => {
     server.history = []; server.canUndo = false; server.canRedo = true;
     const r = await renderUI(<History />);
     await until(() => document.body.textContent!.includes('No changes yet'));
-    (await btn('Redo')).click(); await until(() => server.calls.some((c) => c.path === '/api/redo'));
+    (await btn('Redo')).click(); await until(() => server.calls.some((c) => c.song === '/redo'));
     await r.unmount();
-    server.failures['/api/history'] = [500, 'history unavailable'];
+    server.failures[SONG + '/history'] = [500, 'history unavailable'];
     await renderUI(<History />);
     await until(() => document.body.textContent!.includes('history unavailable'));
   });
-  test('agents page shows how to connect, with copy buttons', async () => {
-    set({ token: 'tok-123' });
+  test('agents page shows how to connect with the project token, its URLs and the API reference', async () => {
     await renderUI(<Agents />);
-    expect(document.body.textContent).toContain('Authorization: Bearer tok-123');
-    expect(document.body.textContent).toContain('daw mcp --url');
+    await until(() => document.body.textContent!.includes('Authorization: Bearer agent-token-1'));
+    expect(document.body.textContent).toContain(`/mcp/${PID}?actor=claude`);
+    expect(document.body.textContent).toContain(`daw mcp --url ${location.origin} --project ${PID}`);
+    expect(document.body.textContent).toContain(`${SONG}/tool/apply`);
+    const ref = [...document.querySelectorAll('a')].find((x) => x.textContent === 'API reference')!;
+    expect(ref.getAttribute('href')).toBe('/docs/api/'); expect(ref.target).toBe('_blank');
     expect(document.querySelectorAll('pre').length).toBe(3);
-    const copy = document.querySelector<HTMLElement>('pre ~ button, .mantine-ActionIcon-root')!;
+    const copy = document.querySelector<HTMLElement>('[aria-label="Copy"]')!;
     const write = vi.fn(async () => {}); Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true });
     copy.click(); await until(() => write.mock.calls.length === 1);
   });
@@ -255,7 +237,7 @@ describe('comment dialog', () => {
     (await btn('Send')).click();
     await until(() => document.body.textContent!.includes('Enter the webhook address'));
     await userEvent.fill(document.querySelector<HTMLInputElement>('.mantine-Modal-content input[type="url"]')!, 'https://hook.test/x');
-    server.failures['/api/comment'] = [502, 'webhook unreachable'];
+    server.failures[SONG + '/comments'] = [502, 'webhook unreachable'];
     (await btn('Send')).click();
     await until(() => document.body.textContent!.includes('webhook unreachable'));
     expect(server.webhook).toBe('https://hook.test/x');
@@ -265,7 +247,7 @@ describe('comment dialog', () => {
     await until(() => server.comments.length === 1);
   });
   test('cancel, and a webhook that cannot be read', async () => {
-    server.failures['/api/webhook'] = [500, 'cannot read hook'];
+    server.failures[SONG + '/webhook'] = [500, 'cannot read hook'];
     await renderUI(<CommentModal />);
     open();
     await until(() => document.body.textContent!.includes('cannot read hook'));
@@ -343,9 +325,9 @@ describe('help and shortcuts', () => {
   test('keyboard shortcuts', async () => {
     await renderUI(<Shortcuts />);
     key(' '); await until(() => lastTransport()?.action === 'play');
-    key('z', { ctrlKey: true }); await until(() => server.calls.some((c) => c.path === '/api/undo'));
-    key('z', { ctrlKey: true, shiftKey: true }); await until(() => server.calls.some((c) => c.path === '/api/redo'));
-    key('y', { metaKey: true }); await until(() => server.calls.filter((c) => c.path === '/api/redo').length === 2);
+    key('z', { ctrlKey: true }); await until(() => server.calls.some((c) => c.song === '/undo'));
+    key('z', { ctrlKey: true, shiftKey: true }); await until(() => server.calls.some((c) => c.song === '/redo'));
+    key('y', { metaKey: true }); await until(() => server.calls.filter((c) => c.song === '/redo').length === 2);
     set({ sel: { track: 'bass', clip: 'bass/a' } });
     key('d', { ctrlKey: true }); await until(() => server.lastCommand()?.cmd === 'duplicate_clip');
     set({ sel: { track: 'bass', clip: 'bass/a' } });

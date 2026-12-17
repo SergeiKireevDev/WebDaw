@@ -18,7 +18,7 @@ function ParamRow({ clip, spec }: { clip: Clip; spec: Spec }) {
   const ref = useRef<HTMLDivElement>(null);
   const busy = useRef(false);
   const setBusy = (b: boolean) => { if (b !== busy.current) { busy.current = b; live.sliderBusy = Math.max(0, live.sliderBusy + (b ? 1 : -1)); } };
-  useEffect(() => () => setBusy(false), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => setBusy(false), []);
   const commit = (n: number) => { if (n !== v) cmd({ cmd: 'set_clip', clip: clip.id, [name]: n }); };
   useCtx(ref, () => ({ title: `${clip.name} · ${label.toLowerCase()}`, value: fmt(v) + ' ' + unit, items: [
     noAuto('Clip settings belong to the clip and are not automated; automate the track volume or a device instead'), null,

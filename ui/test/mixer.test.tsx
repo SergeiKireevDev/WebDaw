@@ -1,9 +1,11 @@
 // The mixer: one strip per track with sends, output, pan, fader and meter.
+import { pushMeters, stepMeters } from '../src/lib/meters';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { Mixer } from '../src/components/mixer/Mixer';
+import { Automation } from '../src/components/auto/Automation';
 import { Meter } from '../src/components/Meter';
-import { get, live, set } from '../src/state/store';
+import { get, live, runFrame, set } from '../src/state/store';
 import { isLog } from '../src/lib/params';
 import { at, contextMenu, drag, frames, key, loadSong, menuItem, pointer, renderUI, tick, until } from './render';
 import { server } from './server';
@@ -198,7 +200,16 @@ describe('pan', () => {
 
   test('a track with a pan lane says so', async () => {
     await mount(() => { server.project.tracks.find((t) => t.id === 'vox')!.automation.push({ target: 'pan', points: [{ time: 0, value: 0.5 }] }); });
-    expect(strip('vox').querySelector('.snd.pan')!.classList.contains('auto')).toBe(true);
+    expect(strip('vox').querySelector('.snd.pan')!.classList.contains('automated')).toBe(true);
+  });
+
+  test('an automated pan stays a slim slider next to the automation view (no style leaks between them)', async () => {
+    await mount(() => { server.project.tracks.find((t) => t.id === 'vox')!.automation.push({ target: 'pan', points: [{ time: 0, value: 0.5 }] }); });
+    // the automation view's stylesheet is loaded alongside the mixer, as in the app
+    await renderUI(<Automation />);
+    const pan = strip('vox').querySelector<HTMLElement>('.snd.pan')!, plain = strip('bass').querySelector<HTMLElement>('.snd.pan')!;
+    expect(pan.getBoundingClientRect().height).toBe(plain.getBoundingClientRect().height);
+    expect(getComputedStyle(pan).flexDirection).not.toBe('column');
   });
 });
 
@@ -271,8 +282,7 @@ describe('sends', () => {
 describe('meters and parameter scales', () => {
   test('meters draw the levels the server streams', async () => {
     await mount();
-    live.meters.vox = [0.5, 1.2]; live.meters.bass = [0.9, 0.001];
-    await frames(3);
+    pushMeters({ vox: [0.5, 1.2], bass: [0.9, 0.001] }, performance.now() - 1000); stepMeters(); runFrame(performance.now());
     const cv = strip('vox').querySelector<HTMLCanvasElement>('.mwrap canvas')!;
     expect(cv.height).toBeGreaterThan(0);
     const px = cv.getContext('2d')!.getImageData(0, 0, cv.width, cv.height).data;
@@ -281,7 +291,7 @@ describe('meters and parameter scales', () => {
 
   test('a meter that is not laid out yet waits', async () => {
     await renderUI(<div style={{ display: 'none' }}><Meter id="x" /></div>);
-    live.meters.x = [1, 1]; await frames(2);
+    pushMeters({ x: [1, 1] }, performance.now() - 1000); stepMeters(); runFrame(performance.now()); await frames(2);
     await renderUI(<Meter id="y" width={10} style={{ height: 40 }} />);
     await frames(2);
   });

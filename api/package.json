@@ -1,0 +1,14 @@
+{
+  "name": "web-daw-api",
+  "private": true,
+  "type": "module",
+  "description": "Generates the Rust routes and the browser client types from openapi.yaml",
+  "scripts": {
+    "generate": "node generate.mjs",
+    "check": "node generate.mjs --check"
+  },
+  "devDependencies": {
+    "openapi-typescript": "^7.13.0",
+    "yaml": "^2.9.1"
+  }
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5b3ff0"/><stop offset=".55" stop-color="#9a4cf5"/><stop offset="1" stop-color="#f0569e"/></linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#ffe6f3"/></linearGradient>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="1.2" stdDeviation="1.4" flood-color="#2a0a5e" flood-opacity=".35"/></filter>
+  </defs>
+  <rect width="64" height="64" rx="0" fill="url(#bg)"/>
+  <rect width="64" height="64" rx="0" fill="url(#sheen)"/>
+  <g fill="url(#bar)" filter="url(#drop)" transform="translate(32 32) scale(0.78) translate(-32 -32)">
+    <rect x="10" y="25" width="6" height="14" rx="3"/>
+    <rect x="20" y="15" width="6" height="34" rx="3"/>
+    <rect x="30" y="9" width="6" height="46" rx="3"/>
+    <rect x="40" y="19" width="6" height="26" rx="3"/>
+    <rect x="50" y="27" width="5" height="10" rx="2.5"/>
+  </g>
+</svg>

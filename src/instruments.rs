@@ -218,6 +218,7 @@ impl Synth {
         }
     }
 
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn start_voice(&mut self, idx: usize, pitch: u8, vel: u8, legato: bool) {
         let glide = self.p.glide;
         self.age += 1;

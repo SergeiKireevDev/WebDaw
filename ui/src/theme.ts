@@ -1,17 +1,22 @@
 import { createTheme, rem, type MantineColorsTuple } from '@mantine/core';
 
-// Graphite surfaces with one violet accent. Status colours follow studio conventions: green
-// plays, red records, amber mutes, blue solos. Track colours are the only other colour on screen.
+// Graphite (dark) or warm paper (light) surfaces with one violet accent. Status colours follow
+// studio conventions: green plays, red records, amber mutes, blue solos. Track colours are the
+// only other colour on screen. The same values are CSS variables (app.css) and the canvas
+// palette (lib/palette.ts).
 const dark: MantineColorsTuple = ['#e6e8eb', '#c1c6cd', '#8e95a1', '#636a75', '#2a2e36', '#1d2026', '#15171b', '#0e1013', '#0a0b0d', '#060708'];
 const accent: MantineColorsTuple = ['#efecff', '#dcd6ff', '#b7abff', '#a191ff', '#8c7bff', '#7d6af7', '#6f5ce8', '#5f4dcf', '#5242b5', '#44369a'];
+// warm greys for the light scheme (Mantine draws light surfaces and borders from `gray`)
+const gray: MantineColorsTuple = ['#fbfaf7', '#f6f4f0', '#eeebe5', '#e4e0d8', '#d8d3c9', '#b9b3a7', '#8f8a80', '#6b675f', '#4a4740', '#2c2a26'];
 const cyan: MantineColorsTuple = ['#e3f6ff', '#c9ecff', '#97daff', '#6dceff', '#4cc3ff', '#36bbff', '#26b6ff', '#0b9fe4', '#008dcc', '#007ab4'];
 
 export const theme = createTheme({
   primaryColor: 'accent',
-  primaryShade: 4,
-  colors: { dark, accent, cyan },
-  white: '#f4f5f7',
-  black: '#0a0b0d',
+  // a deeper violet on paper keeps text and filled buttons at 4.5:1 or better
+  primaryShade: { light: 7, dark: 4 },
+  colors: { dark, gray, accent, cyan },
+  white: '#fdfcfa',
+  black: '#1c1b21',
   fontFamily: 'Inter, "SF Pro Text", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
   fontFamilyMonospace: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace',
   headings: { fontWeight: '600' },

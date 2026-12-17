@@ -5,6 +5,7 @@ import { useEffect, useRef } from 'react';
 import { Box, Button, Group, Text } from '@mantine/core';
 import type { AutoLane, Track } from '../../lib/types';
 import { C, MONO, PPQ, clamp, fmt, meter, posText, sizeCanvas } from '../../lib/util';
+import { tone } from '../../lib/palette';
 import { rel, useRedraw } from '../../lib/canvas';
 import { longPressed, useCtx } from '../../lib/menu';
 import { clearLoop, cmd, nowTick, openAutomation, rulerRelease, scrollTimeline, selectTrack, track, tx, wheelTime, xt } from '../../state/actions';
@@ -62,11 +63,11 @@ export function Lanes() {
     const narrow = G < 200;
     rows.forEach((r, i) => {
       const y = RULER + i * LANE_H; if (y + LANE_H < top || y > top + view) return;
-      const col = r.t.color || C.cyan, pts = r.lane.points, sel = r.t.id === selId;
+      const col = tone(r.t.color || C.cyan), pts = r.lane.points, sel = r.t.id === selId;
       const Y = (v: number) => y + 7 + (1 - norm(r.tg, v)) * (LANE_H - 15);
-      g.fillStyle = sel ? '#191b23' : i % 2 ? '#111317' : '#131519'; g.fillRect(G, y, w, LANE_H - 1);
+      g.fillStyle = sel ? C.laneSelAlt : i % 2 ? C.laneA : C.laneB; g.fillRect(G, y, w, LANE_H - 1);
       g.save(); g.beginPath(); g.rect(G, y, w - G, LANE_H - 1); g.clip();
-      for (let b = firstBar; b <= lastBar; b++) { const px = Math.round(X(b * m.bar)) + 0.5; g.strokeStyle = b % every === 0 ? '#2e323a' : '#1f2227'; g.beginPath(); g.moveTo(px, y); g.lineTo(px, y + LANE_H); g.stroke(); }
+      for (let b = firstBar; b <= lastBar; b++) { const px = Math.round(X(b * m.bar)) + 0.5; g.strokeStyle = b % every === 0 ? C.barMajor : C.bar; g.beginPath(); g.moveTo(px, y); g.lineTo(px, y + LANE_H); g.stroke(); }
       g.globalAlpha = r.t.mute ? 0.45 : 1;
       // the curve, flat before the first point and after the last
       g.beginPath(); g.moveTo(G, Y(pts[0].value));
@@ -78,7 +79,7 @@ export function Lanes() {
       for (const pt of pts) { const px = X(pt.time); if (px < G - 4 || px > w + 4) continue; if (pt.hold) g.fillRect(px - 2.5, Y(pt.value) - 2.5, 5, 5); else { g.beginPath(); g.arc(px, Y(pt.value), 2.5, 0, 7); g.fill(); } }
       g.globalAlpha = 1; g.restore();
       // gutter: track, control, range, and the value under the playhead
-      g.fillStyle = sel ? '#1d2026' : C.bg2; g.fillRect(0, y, G - 1, LANE_H - 1);
+      g.fillStyle = sel ? C.gutterSel : C.bg2; g.fillRect(0, y, G - 1, LANE_H - 1);
       g.fillStyle = col; g.fillRect(0, y, 5, LANE_H - 1);
       g.save(); g.beginPath(); g.rect(0, y, G - 6, LANE_H); g.clip();
       const val = `${fmt(laneValue(pts, now))}${r.tg.unit ? ' ' + r.tg.unit : ''}`;
@@ -100,18 +101,18 @@ export function Lanes() {
       g.fillStyle = C.line; g.fillRect(0, y + LANE_H - 1, G, 1);
     });
     // song end and loop, as on the arrangement
-    const endX = X(p.length); if (endX < w) { g.fillStyle = 'rgba(6,7,9,.45)'; g.fillRect(Math.max(G, endX), RULER, w, h); }
+    const endX = X(p.length); if (endX < w) { g.fillStyle = C.pastEndLanes; g.fillRect(Math.max(G, endX), RULER, w, h); }
     const span = (a: number, b: number, ruler: string, body: string) => { const xa = Math.max(G, X(a)), xb = Math.min(w, X(b)); if (xb <= xa) return; g.fillStyle = body; g.fillRect(xa, 0, xb - xa, h); g.fillStyle = ruler; g.fillRect(xa, top, xb - xa, RULER); };
     g.fillStyle = C.line; g.fillRect(G - 1, 0, 1, h);
     // the ruler stays at the top of the view while the lanes scroll under it
     g.fillStyle = C.bg2; g.fillRect(0, top, w, RULER);
-    if (loop) span(loop[0], loop[1], 'rgba(76,195,255,.18)', 'rgba(76,195,255,.05)');
+    if (loop) span(loop[0], loop[1], C.cyanTop, C.cyanBody);
     const d = dragRef.current;
-    if (d?.mode === 'ruler' && d.moved) span(Math.min(d.t0, d.t1), Math.max(d.t0, d.t1), 'rgba(140,123,255,.35)', 'rgba(140,123,255,.07)');
+    if (d?.mode === 'ruler' && d.moved) span(Math.min(d.t0, d.t1), Math.max(d.t0, d.t1), C.dragRuler, C.dragBody);
     g.font = `11px ${MONO}`;
     for (let b = firstBar; b <= lastBar; b++) {
       const px = Math.round(X(b * m.bar)) + 0.5; if (px < G || b % every) continue;
-      g.strokeStyle = '#2e323a'; g.beginPath(); g.moveTo(px, top); g.lineTo(px, top + RULER); g.stroke();
+      g.strokeStyle = C.tickMajor; g.beginPath(); g.moveTo(px, top); g.lineTo(px, top + RULER); g.stroke();
       g.fillStyle = C.dim; g.fillText(String(b + 1), px + 4, top + RULER / 2);
     }
     g.fillStyle = C.line; g.fillRect(0, top + RULER - 1, w, 1);
@@ -218,7 +219,7 @@ export function Lanes() {
   // a lane that does not exist yet: the editor opens on the selected track, where the Lane list picks the control
   const addLane = () => { const t = track(selTrack); if (t) openAutomation(t.id, get().autoTarget); };
   return (
-    <Box className="auto">
+    <Box className="automation">
       <Group className="auto-bar" gap="xs" wrap="nowrap">
         <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>{rowsCount ? `${rowsCount} lane${rowsCount > 1 ? 's' : ''}${mobile ? '' : ` on ${nTracks} track${nTracks > 1 ? 's' : ''}`}` : 'No automation yet'}</Text>
         <Button size="compact-sm" variant="default" disabled={!cur} onClick={addLane} title="Open the editor on the selected track to automate a control that has no lane yet" style={{ minWidth: 0 }}>

@@ -1,11 +1,12 @@
 // Drawing and filter maths shared by the device displays.
 import { clamp } from '../../lib/util';
+import { C } from '../../lib/palette';
 import { DC, MONO10, type CardModel } from './model';
 
 export type G = CanvasRenderingContext2D;
 
 export function dot(g: G, x: number, y: number, col: string, on: boolean, r = 5) {
-  g.beginPath(); g.arc(x, y, on ? r + 2 : r, 0, 7); g.fillStyle = on ? '#fff' : col; g.fill();
+  g.beginPath(); g.arc(x, y, on ? r + 2 : r, 0, 7); g.fillStyle = on ? C.ink : col; g.fill();
   g.lineWidth = 1.5; g.strokeStyle = on ? col : DC.bg; g.stroke(); g.lineWidth = 1;
 }
 
@@ -41,9 +42,9 @@ export function spectrum(g: G, w: number, h: number, card: CardModel, which: 'pr
   if (!any) return;
   if (fill) {
     g.lineTo(w, h); g.lineTo(0, h); g.closePath();
-    const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, 'rgba(76,195,255,.42)'); gr.addColorStop(1, 'rgba(76,195,255,.04)');
+    const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, C.specTop); gr.addColorStop(1, C.specBottom);
     g.fillStyle = gr; g.fill();
-  } else { g.strokeStyle = 'rgba(230,232,235,.28)'; g.stroke(); }
+  } else { g.strokeStyle = C.curveIdle; g.stroke(); }
 }
 export type Coef = [number, number, number, number, number];
 export function biquad(type: string, f: number, q: number, gdb: number, sr: number): Coef {
@@ -89,10 +90,10 @@ export function history(g: G, w: number, h: number, card: CardModel, o: { top: n
   const hs = card.hist, N = 220, step = w / (N - 1), x = (i: number) => w - (hs.length - 1 - i) * step;
   const from = Math.max(0, hs.length - N);
   if (hs.length - from > 1) {
-    g.beginPath(); g.moveTo(x(from), h); for (let i = from; i < hs.length; i++) g.lineTo(x(i), y(hs[i].in + (o.offset || 0))); g.lineTo(w, h); g.closePath(); g.fillStyle = 'rgba(142,149,161,.30)'; g.fill();
+    g.beginPath(); g.moveTo(x(from), h); for (let i = from; i < hs.length; i++) g.lineTo(x(i), y(hs[i].in + (o.offset || 0))); g.lineTo(w, h); g.closePath(); g.fillStyle = C.inFill; g.fill();
     g.beginPath(); for (let i = from; i < hs.length; i++) { const yy = y(hs[i].out); if (i === from) g.moveTo(x(i), yy); else g.lineTo(x(i), yy); } g.strokeStyle = DC.cyan; g.lineWidth = 1.4; g.stroke(); g.lineWidth = 1;
     const gy = (gr: number) => Math.min(h * 0.6, gr / 24 * h * 0.6);
-    g.beginPath(); g.moveTo(x(from), 0); for (let i = from; i < hs.length; i++) g.lineTo(x(i), gy(hs[i].gr)); g.lineTo(w, 0); g.closePath(); g.fillStyle = 'rgba(140,123,255,.55)'; g.fill();
+    g.beginPath(); g.moveTo(x(from), 0); for (let i = from; i < hs.length; i++) g.lineTo(x(i), gy(hs[i].gr)); g.lineTo(w, 0); g.closePath(); g.fillStyle = C.grFill; g.fill();
   }
   return y;
 }

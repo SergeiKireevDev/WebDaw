@@ -5,8 +5,9 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { Button, NativeSelect, Text } from '@mantine/core';
 import { askText } from '../../lib/ui';
 import { clamp, pitchName, trim } from '../../lib/util';
+import { C } from '../../lib/palette';
 import { get } from '../../state/store';
-import { api, audition, cmd } from '../../state/actions';
+import { songPeaks, audition, cmd } from '../../state/actions';
 import { DC, MONO10, fmtHz, fmtVal, tidy, useCard, type CardModel } from './model';
 import { biquad, biquadDb, compGr, dot, freqGrid, fx, grText, history, spectrum, svfDb, xf, type Coef, type G } from './draw';
 import { Display, Knob, Seg, Toggle, paramMenu, type Handle } from './controls';
@@ -23,12 +24,12 @@ const Row = ({ children, className = '' }: { children: ReactNode; className?: st
 // ------------------------------------------------------------------------ eq
 interface Band { key: string; name: string; short: string; col: string; f: string; g?: string; q?: string; s?: string; type: string }
 const EQ_BANDS: Band[] = [
-  { key: 'hp', name: 'High-pass', short: 'HP', col: '#ff5c5c', f: 'hp_freq', s: 'hp_slope', type: 'hp' },
-  { key: 'low', name: 'Low shelf', short: 'Low', col: '#f5b14c', f: 'low_freq', g: 'low_gain', type: 'ls' },
-  { key: 'mid1', name: 'Peak 1', short: 'Peak 1', col: '#f2e55c', f: 'mid1_freq', g: 'mid1_gain', q: 'mid1_q', type: 'pk' },
-  { key: 'mid2', name: 'Peak 2', short: 'Peak 2', col: '#3ecf8e', f: 'mid2_freq', g: 'mid2_gain', q: 'mid2_q', type: 'pk' },
-  { key: 'high', name: 'High shelf', short: 'High', col: '#4cc3ff', f: 'high_freq', g: 'high_gain', type: 'hs' },
-  { key: 'lp', name: 'Low-pass', short: 'LP', col: '#b48cff', f: 'lp_freq', s: 'lp_slope', type: 'lp' },
+  { key: 'hp', name: 'High-pass', short: 'HP', get col() { return C.err; }, f: 'hp_freq', s: 'hp_slope', type: 'hp' },
+  { key: 'low', name: 'Low shelf', short: 'Low', get col() { return C.warn; }, f: 'low_freq', g: 'low_gain', type: 'ls' },
+  { key: 'mid1', name: 'Peak 1', short: 'Peak 1', get col() { return C.yellow; }, f: 'mid1_freq', g: 'mid1_gain', q: 'mid1_q', type: 'pk' },
+  { key: 'mid2', name: 'Peak 2', short: 'Peak 2', get col() { return C.ok; }, f: 'mid2_freq', g: 'mid2_gain', q: 'mid2_q', type: 'pk' },
+  { key: 'high', name: 'High shelf', short: 'High', get col() { return C.cyan; }, f: 'high_freq', g: 'high_gain', type: 'hs' },
+  { key: 'lp', name: 'Low-pass', short: 'LP', get col() { return C.lilac; }, f: 'lp_freq', s: 'lp_slope', type: 'lp' },
 ];
 // Q of each section of the high-pass and low-pass for 12, 24, 36 and 48 dB/octave (as in effects.rs)
 const EQ_SLOPE_Q = [[0.7071], [0.5412, 1.3066], [0.5176, 0.7071, 1.9319], [0.5098, 0.6013, 0.9, 2.5629]];
@@ -73,12 +74,12 @@ export function EqPanel({ card }: P) {
             g.fillStyle = EQ_BANDS[sb].col + '30'; g.fill(); g.strokeStyle = EQ_BANDS[sb].col + 'aa'; g.stroke();
           }
           const ys = curve(cos.flat());
-          g.beginPath(); g.moveTo(0, dy(0)); xs.forEach((x, i) => g.lineTo(x, ys[i])); g.lineTo(w, dy(0)); g.closePath(); g.fillStyle = 'rgba(255,255,255,.07)'; g.fill();
-          g.beginPath(); xs.forEach((x, i) => (i ? g.lineTo(x, ys[i]) : g.moveTo(x, ys[i]))); g.strokeStyle = card.d.bypass ? DC.faint : '#fff'; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
+          g.beginPath(); g.moveTo(0, dy(0)); xs.forEach((x, i) => g.lineTo(x, ys[i])); g.lineTo(w, dy(0)); g.closePath(); g.fillStyle = C.curveFill; g.fill();
+          g.beginPath(); xs.forEach((x, i) => (i ? g.lineTo(x, ys[i]) : g.moveTo(x, ys[i]))); g.strokeStyle = card.d.bypass ? DC.faint : C.curve; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
           g.restore();
           for (const b of EQ_BANDS) {
             const x = nodeX(b), y = nodeY(b), on = sel === b.key;
-            if (off(b)) { g.beginPath(); g.arc(x, y, 5, 0, 7); g.strokeStyle = b.col; g.lineWidth = 1.5; g.stroke(); g.lineWidth = 1; if (on) { g.beginPath(); g.arc(x, y, 8, 0, 7); g.strokeStyle = '#fff'; g.stroke(); } } else dot(g, x, y, b.col, on);
+            if (off(b)) { g.beginPath(); g.arc(x, y, 5, 0, 7); g.strokeStyle = b.col; g.lineWidth = 1.5; g.stroke(); g.lineWidth = 1; if (on) { g.beginPath(); g.arc(x, y, 8, 0, 7); g.strokeStyle = C.ink; g.stroke(); } } else dot(g, x, y, b.col, on);
           }
           const b = EQ_BANDS.find((x) => x.key === sel);
           g.fillStyle = b ? b.col : DC.faint; g.font = '11px system-ui'; g.fillText(b ? describe(b) : 'Drag a point · wheel: width of a peak, steepness of a cut · double-click resets a band', 8, 11);
@@ -149,8 +150,8 @@ function FilterView({ card, W, Hh, n }: P & { W: number; Hh: number; n: FilterNa
           const cc = clamp(c, 20, 20000); g.setLineDash([3, 4]); path(cc); g.strokeStyle = col + '99'; g.stroke(); g.setLineDash([]);
           if (lab) { g.fillStyle = col; g.fillText(lab, clamp(fx(cc, w) - 9, 2, w - 22), PH - 8); }
         }
-        path(fc); g.lineTo(w, PH); g.lineTo(0, PH); g.closePath(); g.fillStyle = 'rgba(255,255,255,.06)'; g.fill();
-        path(fc); g.strokeStyle = card.d.bypass || ty === 3 ? DC.faint : '#fff'; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
+        path(fc); g.lineTo(w, PH); g.lineTo(0, PH); g.closePath(); g.fillStyle = C.curveFillSoft; g.fill();
+        path(fc); g.strokeStyle = card.d.bypass || ty === 3 ? DC.faint : C.curve; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
         g.restore();
         const on = st.active || st.hover;
         dot(g, nx(), ny(), DC.pink, !!on);
@@ -195,7 +196,7 @@ export function CompressorPanel({ card }: P) {
             const tx = X(card.p.threshold); g.strokeStyle = DC.warn + '88'; g.beginPath(); g.moveTo(tx + 0.5, pad); g.lineTo(tx + 0.5, N - pad); g.stroke();
             g.save(); g.beginPath(); g.rect(pad, pad, span, span); g.clip();
             g.beginPath(); for (let db = LO; db <= 0; db += 0.5) { if (db === LO) g.moveTo(X(db), Y(out(db))); else g.lineTo(X(db), Y(out(db))); }
-            g.strokeStyle = card.d.bypass ? DC.faint : '#fff'; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
+            g.strokeStyle = card.d.bypass ? DC.faint : C.curve; g.lineWidth = 1.8; g.stroke(); g.lineWidth = 1;
             const m = card.meter, keyed = card.d.sidechain && get().project?.tracks.find((x) => x.id === card.d.sidechain);
             if (keyed) { g.fillStyle = DC.cyan; g.font = '11px system-ui'; g.fillText(`keyed by ${keyed.name}`, pad + 3, N - pad - 8); g.font = MONO10; }
             // (with a sidechain the detector listens to the other track, whose level is not shown here)
@@ -270,7 +271,7 @@ export function SaturatorPanel({ card }: P) {
             g.strokeStyle = DC.grid; g.beginPath(); g.moveTo(N / 2 + 0.5, 0); g.lineTo(N / 2 + 0.5, N); g.moveTo(0, N / 2 + 0.5); g.lineTo(N, N / 2 + 0.5); g.stroke();
             g.strokeStyle = DC.grid2; g.setLineDash([3, 4]); g.beginPath(); g.moveTo(Px(-1), Q(-1)); g.lineTo(Px(1), Q(1)); g.stroke(); g.setLineDash([]);
             const line = (a: number, b: number) => { g.beginPath(); for (let i = 0; i <= 80; i++) { const x = a + (b - a) * i / 80; if (i) g.lineTo(Px(x), Q(f(x))); else g.moveTo(Px(x), Q(f(x))); } };
-            line(-1, 1); g.strokeStyle = card.d.bypass ? DC.faint : '#fff'; g.lineWidth = 1.6; g.stroke();
+            line(-1, 1); g.strokeStyle = card.d.bypass ? DC.faint : C.curve; g.lineWidth = 1.6; g.stroke();
             // the part of the curve the signal is reaching right now
             const lvl = card.meter ? Math.min(1, Math.pow(10, card.meter.in / 20)) : 0;
             if (lvl > 0.003) { line(-lvl, lvl); g.strokeStyle = DC.pink; g.lineWidth = 3; g.stroke(); }
@@ -438,7 +439,7 @@ export function WidthPanel({ card }: P) {
             // how wide the sound coming out actually is
             const side = m.side ?? 0;
             card.wsm = (card.wsm ?? 0) + (Math.atan2(Math.sqrt(side), Math.sqrt(Math.max(0, 1 - side))) - (card.wsm ?? 0)) * 0.2;
-            g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, R * 0.72, -Math.PI / 2 - card.wsm, -Math.PI / 2 + card.wsm); g.closePath(); g.fillStyle = 'rgba(140,123,255,.45)'; g.fill();
+            g.beginPath(); g.moveTo(cx, cy); g.arc(cx, cy, R * 0.72, -Math.PI / 2 - card.wsm, -Math.PI / 2 + card.wsm); g.closePath(); g.fillStyle = C.widthFill; g.fill();
           }
           if (card.p.bass_mono > 10) { g.fillStyle = DC.warn; g.fillRect(cx - 2, cy - 30, 4, 30); g.fillText(`mono below ${fmtHz(card.p.bass_mono)}`, cx + 8, cy - 10); }
           // phase correlation: +1 mono, 0 wide, below 0 parts cancel when summed to mono
@@ -599,7 +600,7 @@ function drawZones(g: G, w: number, h: number, zones: Zone[]) {
   for (const z of zones) {
     const x0 = kx(z.lo), x1 = kx(z.hi + 1), y0 = vy(z.vel_hi), y1 = vy(z.vel_lo - 1);
     g.fillStyle = `hsla(${(z.root * 29 + (z.vel_lo > 1 ? 40 : 0)) % 360}, 70%, 60%, .45)`; g.fillRect(x0 + 0.5, y0 + 0.5, Math.max(1, x1 - x0 - 1), Math.max(1, y1 - y0 - 1));
-    const rx = (kx(z.root) + kx(z.root + 1)) / 2; g.fillStyle = '#fff'; g.fillRect(rx - 0.5, y0 + 1, 1, y1 - y0 - 2);
+    const rx = (kx(z.root) + kx(z.root + 1)) / 2; g.fillStyle = C.ink; g.fillRect(rx - 0.5, y0 + 1, 1, y1 - y0 - 2);
   }
   g.fillStyle = DC.faint; g.font = '9px ui-monospace, monospace'; g.textBaseline = 'alphabetic';
   for (let c = 12; c <= 108; c += 12) { g.fillRect(kx(c), h - 11, 1, 3); g.fillText('C' + (c / 12 - 1), kx(c) + 2, h - 2); }
@@ -610,7 +611,7 @@ export function SamplerPanel({ card }: P) {
   useEffect(() => {
     if (!sample || zones.length || peakCache[sample]) return;
     peakCache[sample] = 'loading';
-    api('/api/peaks?path=' + encodeURIComponent(sample)).then((pk) => { peakCache[sample] = pk; card.dirty = true; }).catch(() => {});
+    songPeaks(sample).then((pk) => { peakCache[sample] = pk; card.dirty = true; }).catch(() => {});
   }, [sample, zones.length, card]);
   const mapFolder = async () => {
     const folder = await askText('Map folder', 'Folder inside the project that holds the WAV files. Note names and velocity layers are read from the file names (C3, F#2, vl2, pp…ff).', 'samples/fm-piano');

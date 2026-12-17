@@ -15,7 +15,7 @@ const px = (tick: number) => tick / 960 * get().view.ppb - get().view.scrollX;
 const P = (tick: number, row: number, dy = 30) => at(cv(), px(tick), RULER + row * ROW + dy);
 const ruler = (tick: number) => at(cv(), px(tick), 10);
 const notes = () => [...document.querySelectorAll('.mantine-Notification-root')].map((n) => n.textContent || '');
-const lastTransport = () => [...server.calls].reverse().find((c) => c.path === '/api/transport')?.body;
+const lastTransport = () => [...server.calls].reverse().find((c) => c.song === '/transport')?.body;
 
 beforeEach(async () => {
   await loadSong({ socket: true });

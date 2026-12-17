@@ -1,3 +1,4 @@
+import { C } from '../../lib/palette';
 // The state of one device card: its parameter values as shown (which run ahead of the saved
 // ones while a control moves), the live measurements the server streams for it, and the
 // displays to redraw. While a control moves the value goes to the server as a live preview
@@ -12,7 +13,12 @@ import { cmd, wsSend } from '../../state/actions';
 export const TITLES: Record<string, string> = { eq: 'EQ', compressor: 'Compressor', reverb: 'Reverb', delay: 'Delay', chorus: 'Chorus', saturator: 'Saturator', limiter: 'Limiter', filter: 'Filter', width: 'Stereo width', gain: 'Gain', synth: 'Synth', drums: 'Drum machine', sampler: 'Sampler' };
 export const FFT_KINDS = ['eq', 'filter', 'synth'];
 export const MONO10 = '10px ui-monospace, Menlo, monospace';
-export const DC = { bg: '#0a0b0d', grid: '#1a1d22', grid2: '#2a2e36', dim: '#8e95a1', faint: '#636a75', text: '#e6e8eb', cyan: '#4cc3ff', pink: '#8c7bff', ok: '#3ecf8e', warn: '#f5b14c', err: '#ff5c5c' };
+/** The device displays' colours: the shared palette under the names the panels use. */
+export const DC = {
+  get bg() { return C.deep; }, get grid() { return C.grid; }, get grid2() { return C.grid2; }, get dim() { return C.dim; },
+  get faint() { return C.faint; }, get text() { return C.text; }, get cyan() { return C.cyan; }, get pink() { return C.pink; },
+  get ok() { return C.ok; }, get warn() { return C.warn; }, get err() { return C.err; },
+};
 
 // ------------------------------------------------------------ value mapping
 export const isInt = (p: ParamSpec) => ['oct', 'voices', 'note'].includes(p.unit || '') || (p.unit === 'st' && p.max - p.min > 20);

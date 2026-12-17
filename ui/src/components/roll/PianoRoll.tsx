@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Box, Group, Select, Text } from '@mantine/core';
 import type { Note } from '../../lib/types';
 import { C, MONO, PPQ, clamp, meter, sizeCanvas } from '../../lib/util';
+import { tone } from '../../lib/palette';
 import { rel, useRedraw } from '../../lib/canvas';
 import { overlayOpen } from '../../lib/ui';
 import { longPressed, useCtx, type MenuSpec } from '../../lib/menu';
@@ -30,6 +31,12 @@ const drag = () => R.drag as Drag | null;
 let pendingReveal: Note[] | null = null;
 let applyReveal: (() => void) | null = null;
 registerRevealNotes((notes) => { pendingReveal = notes.length ? notes : null; applyReveal?.(); bumpRedraw(); });
+
+/** The note under the pointer is part of a selection of two or more. */
+type At = { note?: Note | null; st: RollState };
+const inGroup = (h: At) => !!h.note && R.sel.has(nkey(h.note)) && chosen(h.st).length > 1;
+/** Remove the note under the pointer, or the whole selection when it is one of the selected. */
+const removeNote = (h: At) => { deleteNotes(h.st, R.sel.has(nkey(h.note!)) ? chosen(h.st) : [h.note!]); bumpRedraw(); };
 
 export function PianoRoll() {
   const mobile = useDaw((s) => s.mobile);
@@ -56,18 +63,18 @@ export function PianoRoll() {
     g.font = '10px system-ui'; g.textBaseline = 'middle';
     rows.forEach((r, i) => {
       const black = [1, 3, 6, 8, 10].includes(r.pitch % 12) && rows.length > 20;
-      g.fillStyle = black ? '#121418' : '#17191e'; g.fillRect(KEYS_W, i * rh, w, rh - 1);
-      g.fillStyle = black ? C.deep : '#20232a'; g.fillRect(0, i * rh, KEYS_W - 1, rh - 1);
+      g.fillStyle = black ? C.rowBlack : C.rowWhite; g.fillRect(KEYS_W, i * rh, w, rh - 1);
+      g.fillStyle = black ? C.keyBlack : C.keyWhite; g.fillRect(0, i * rh, KEYS_W - 1, rh - 1);
       if (rows.length <= 20 || r.pitch % 12 === 0 || rh >= 15) { g.fillStyle = r.pitch % 12 === 0 || rows.length <= 20 ? C.text : C.faint; g.fillText(r.name, 5, i * rh + rh / 2); }
     });
     for (let tk = 0; tk <= content; tk += R.grid) {
       const bar = tk % m.bar === 0, beat = tk % m.beat === 0;
       if (!beat && R.grid / PPQ * R.ppb < 7) continue;
-      g.strokeStyle = bar ? '#3a3f49' : beat ? C.grid2 : '#1a1d22';
+      g.strokeStyle = bar ? C.strong : beat ? C.grid2 : C.grid;
       const px = Math.round(x(tk)) + 0.5; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, h); g.stroke();
     }
-    g.fillStyle = 'rgba(6,7,9,.55)'; g.fillRect(x(content), 0, w, h);
-    const col = t.color || C.cyan;
+    g.fillStyle = C.pastEndRoll; g.fillRect(x(content), 0, w, h);
+    const col = tone(t.color || C.cyan);
     const d = drag();
     for (const n of notes) {
       const i = rows.findIndex((r) => r.pitch === n.pitch); if (i < 0) continue;
@@ -75,13 +82,13 @@ export function PianoRoll() {
       g.globalAlpha = 0.4 + 0.6 * n.velocity / 127; g.fillStyle = col; g.beginPath(); g.roundRect(nx, i * rh + 1, nw, rh - 3, 2.5); g.fill();
       const picked = R.sel.has(nkey(n)) || (d && 'group' in d && d.picked && d.group.some((q) => q.n === n));
       g.globalAlpha = 1;
-      if (picked) { g.fillStyle = 'rgba(255,255,255,.3)'; g.beginPath(); g.roundRect(nx, i * rh + 1, nw, rh - 3, 2.5); g.fill(); }
-      g.strokeStyle = picked || (d && 'note' in d && n === d.note) ? '#fff' : 'rgba(255,255,255,.18)'; g.beginPath(); g.roundRect(nx + 0.5, i * rh + 1.5, nw - 1, rh - 4, 2); g.stroke();
+      if (picked) { g.fillStyle = C.notePicked; g.beginPath(); g.roundRect(nx, i * rh + 1, nw, rh - 3, 2.5); g.fill(); }
+      g.strokeStyle = picked || (d && 'note' in d && n === d.note) ? C.ink : C.noteEdge; g.beginPath(); g.roundRect(nx + 0.5, i * rh + 1.5, nw - 1, rh - 4, 2); g.stroke();
     }
     if (d?.mode === 'marquee' && d.moved) {
       const mx = Math.min(d.x0, d.x1), my = Math.min(d.y0, d.y1), mw = Math.abs(d.x1 - d.x0), mh = Math.abs(d.y1 - d.y0);
-      g.fillStyle = 'rgba(255,255,255,.08)'; g.fillRect(mx, my, mw, mh);
-      g.strokeStyle = '#fff'; g.setLineDash([4, 3]); g.strokeRect(mx + 0.5, my + 0.5, mw, mh); g.setLineDash([]);
+      g.fillStyle = C.marquee; g.fillRect(mx, my, mw, mh);
+      g.strokeStyle = C.ink; g.setLineDash([4, 3]); g.strokeRect(mx + 0.5, my + 0.5, mw, mh); g.setLineDash([]);
     }
     const tick = nowTick() - clip.start;
     if (tick >= 0 && tick < clip.length) { const px = x(tick % content); g.strokeStyle = C.pink; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, h); g.stroke(); }
@@ -118,14 +125,14 @@ export function PianoRoll() {
     for (let tk = first; tk <= content; tk += m.beat) {
       const px = Math.round(x(tk)) + 0.5; if (px < KEYS_W - 1 || px > w) continue;
       const abs = clip.start + tk, bar = abs % m.bar === 0;
-      g.strokeStyle = bar ? '#3a3f49' : C.grid2; g.beginPath(); g.moveTo(px, bar ? 0 : H - 6); g.lineTo(px, H); g.stroke();
+      g.strokeStyle = bar ? C.strong : C.grid2; g.beginPath(); g.moveTo(px, bar ? 0 : H - 6); g.lineTo(px, H); g.stroke();
       if (bar) { g.fillStyle = C.dim; g.fillText(String(abs / m.bar + 1), px + 4, H / 2 - 1); }
     }
     const span = (a: number, b: number, fill: string) => { const xa = Math.max(KEYS_W, x(a)), xb = Math.min(w, x(b)); if (xb > xa) { g.fillStyle = fill; g.fillRect(xa, 0, xb - xa, H); } };
     const loop = get().loop;
-    if (loop) span(Math.max(0, loop[0] - clip.start), Math.min(content, loop[1] - clip.start), 'rgba(76,195,255,.30)');
+    if (loop) span(Math.max(0, loop[0] - clip.start), Math.min(content, loop[1] - clip.start), C.cyanRuler);
     const rd = rulerDrag.current;
-    if (rd?.moved) span(Math.min(rd.t0, rd.t1), Math.max(rd.t0, rd.t1), 'rgba(140,123,255,.35)');
+    if (rd?.moved) span(Math.min(rd.t0, rd.t1), Math.max(rd.t0, rd.t1), C.dragRuler);
     const tick = nowTick() - clip.start;
     if (tick >= 0 && tick < clip.length) { const px = x(tick % content); if (px >= KEYS_W) { g.fillStyle = C.pink; g.beginPath(); g.moveTo(px - 5, 0); g.lineTo(px + 5, 0); g.lineTo(px, 8); g.fill(); g.fillRect(px - 0.75, 0, 1.5, H); } }
     g.fillStyle = C.bg2; g.fillRect(0, 0, KEYS_W - 1, H);
@@ -182,9 +189,6 @@ export function PianoRoll() {
   };
   type Hit = NonNullable<ReturnType<typeof locate>>;
   // the note under the pointer is part of a selection of two or more
-  const inGroup = (h: Hit) => !!h.note && R.sel.has(nkey(h.note)) && chosen(h.st).length > 1;
-  // removing a selected note removes the whole selection
-  const removeNote = (h: Hit) => { deleteNotes(h.st, R.sel.has(nkey(h.note!)) ? chosen(h.st) : [h.note!]); draw(); };
 
   useEffect(() => {
     const c = cvRef.current!, wrap = wrapRef.current!;

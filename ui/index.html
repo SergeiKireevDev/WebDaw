@@ -1,11 +1,27 @@
 <!doctype html>
-<html lang="en" data-mantine-color-scheme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#181530">
+<meta name="theme-color" content="#15171b">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#eeebe5">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#15171b">
+<meta name="color-scheme" content="dark light">
 <title>Web DAW</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23181530'/%3E%3Cpath d='M3 11V6M6 12V4M9 10V7M12 12V5' stroke='%23ff5fa2' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/favicon-16.png" type="image/png" sizes="16x16">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<script>
+  // the chosen theme before anything is drawn, so a light theme does not flash dark (Mantine reads the same key)
+  (function () {
+    var pref = 'auto';
+    try { pref = localStorage.getItem('daw-theme') || 'auto'; } catch (e) {}
+    var dark = pref === 'dark' || (pref !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-mantine-color-scheme', dark ? 'dark' : 'light');
+  })();
+</script>
 </head>
 <body>
 <div id="root"></div>

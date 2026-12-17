@@ -9,6 +9,7 @@ pub fn read(path: &Path) -> Result<(Vec<Frame>, u32)> {
     parse(&data)
 }
 
+#[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
 pub fn parse(data: &[u8]) -> Result<(Vec<Frame>, u32)> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         bail!("not a WAV file (only RIFF/WAVE is supported; convert other formats to WAV first)");
@@ -109,8 +110,7 @@ pub fn encode(frames: &[Frame], sr: u32, depth: BitDepth, dither: bool) -> Vec<u
     out.extend_from_slice(&(data_len as u32).to_le_bytes());
     let mut rng = Rng::new(0xD17E);
     for f in frames {
-        for c in 0..2 {
-            let x = f[c];
+        for &x in f.iter().take(2) {
             match depth {
                 BitDepth::F32 => out.extend_from_slice(&(x as f32).to_le_bytes()),
                 BitDepth::I16 | BitDepth::I24 => {

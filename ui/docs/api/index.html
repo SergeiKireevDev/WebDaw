@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- images from this server only: Redoc would otherwise fetch its badge from a CDN (it hides it when blocked) -->
+<meta http-equiv="Content-Security-Policy" content="img-src 'self' data: blob:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web DAW API reference</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>
+  html, body { margin: 0; background: #fbfaf7; }
+  .bar { position: sticky; top: 0; z-index: 10; height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 18px; background: #15171b; color: #e6e8eb; border-bottom: 1px solid #2a2e36; font: 600 14px/1 Inter, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .bar svg { flex: none; }
+  .bar .grow { flex: 1; }
+  .bar a { color: #b7abff; text-decoration: none; font-weight: 500; font-size: 13px; }
+  .bar a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <img src="/favicon.svg" width="26" height="26" alt="" />
+  <span>Web DAW API</span>
+  <span class="grow"></span>
+  <a href="/">← Back to the app</a>
+</header>
+<div id="redoc"></div>
+<script type="module">
+  // Redoc 3 ships its standalone bundle as an ES module (copied into the build by vite.config.ts);
+  // the import stays as written so the browser loads that file. The spec is the one the server
+  // serves (generated from api/openapi.yaml).
+  const { init } = await import(/* @vite-ignore */ '/docs/api/redoc.standalone.js');
+  init('/openapi.json', {
+    hideDownloadButton: false,
+    expandResponses: '200,201',
+    scrollYOffset: 52,
+    theme: {
+      colors: { primary: { main: '#6f5ce8' }, success: { main: '#2fa36f' }, warning: { main: '#d6912c' }, error: { main: '#e0484d' }, text: { primary: '#1c1b21' } },
+      typography: { fontFamily: 'Inter, system-ui, -apple-system, "Segoe UI", sans-serif', headings: { fontFamily: 'Inter, system-ui, sans-serif', fontWeight: '600' }, code: { fontFamily: '"JetBrains Mono", ui-monospace, Menlo, monospace' } },
+      sidebar: { backgroundColor: '#15171b', textColor: '#c1c6cd', activeTextColor: '#b7abff', groupItems: { activeTextColor: '#b7abff' } },
+      rightPanel: { backgroundColor: '#1d2026' },
+    },
+  }, document.getElementById('redoc'));
+</script>
+</body>
+</html>

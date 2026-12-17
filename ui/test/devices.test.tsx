@@ -4,7 +4,7 @@ import { userEvent } from 'vitest/browser';
 import { DeviceRack } from '../src/components/devices/DeviceRack';
 import { emitReconnect, get, live, set, useDaw } from '../src/state/store';
 import { at, contextMenu, drag, frames, key, menuItem, pointer, renderUI, tick, until, wheel, loadSong } from './render';
-import { server } from './server';
+import { server, SONG } from './server';
 import { answerModal, cancelModal, cardOf, clickEl, grabSpots, runFrames, paramMsgs, poke, selectTrack, setCommands, settle, sweep } from './devices-helpers';
 import { device } from './fixtures';
 
@@ -259,7 +259,7 @@ describe('knobs', () => {
 
   test('a refused commit puts the engine back to the saved value', async () => {
     await mount('vox');
-    server.failures['/api/commands'] = [400, 'nope'];
+    server.failures[SONG + '/commands'] = [400, 'nope'];
     const knob = cardOf('vox/gain').querySelector<HTMLElement>('.knob[data-param="gain"]')!;
     await drag(knob, at(knob, 20, 20), at(knob, 20, -30), { steps: 5 }); await settle();
     expect(paramMsgs().at(-1)).toEqual({ type: 'param', device: 'vox/gain', params: { gain: 0 } });
@@ -417,7 +417,7 @@ describe('every device has its interface, and its displays can be grabbed', () =
 
   test('the sampler: a waveform, a key map, mapping a folder', async () => {
     await mount('keys', () => { server.project.tracks.find((t) => t.id === 'keys')!.instrument!.sample = 'samples/rhodes.wav'; });
-    await until(() => server.calls.some((c) => c.path.startsWith('/api/peaks')));
+    await until(() => server.calls.some((c) => c.song === '/peaks'));
     await settle(); await frames(3);
     const keys = cardOf('keys/sampler');
     expect(keys.querySelector('[data-param="root"]')).toBeTruthy();

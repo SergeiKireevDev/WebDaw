@@ -87,7 +87,7 @@ function SendSlot({ t, bus, hl }: { t: Track; bus: Track; hl: boolean }) {
   }));
   return (
     <div ref={ref} {...ctl} className={'snd' + (v !== null ? ' on' : '') + (hl && v !== null ? ' hl' : '')} data-bus={bus.id} data-c={'send:' + bus.id}
-      style={{ '--bc': bus.color || '#4cc3ff' } as CSSProperties} aria-label={`Send to ${bus.name}`} aria-valuetext={v === null ? 'off' : dbText(v) + ' dB'}
+      style={{ '--bc': bus.color || 'var(--cyan)' } as CSSProperties} aria-label={`Send to ${bus.name}`} aria-valuetext={v === null ? 'off' : dbText(v) + ' dB'}
       title={`Send ${t.name} → ${bus.name} (after the fader)\nDrag sideways to set the level · all the way left turns it off · double-click turns it on or off · Shift for fine steps`}>
       <i style={{ width: (v === null ? 0 : toNorm(v) * 100).toFixed(1) + '%' }} /><b>{bus.name}</b><span>{v === null ? 'off' : dbText(v)}</span>
     </div>
@@ -115,7 +115,7 @@ function PanSlot({ t }: { t: Track }) {
       { label: 'Centre', disabled: !t.pan, run: () => cmd({ cmd: 'set_track', track: t.id, pan: 0 }) }],
   }));
   return (
-    <div ref={ref} {...ctl} className={'snd pan on' + (auto ? ' auto' : '')} data-c="pan" aria-label="Pan" aria-valuetext={panText(v)}
+    <div ref={ref} {...ctl} className={'snd pan on' + (auto ? ' automated' : '')} data-c="pan" aria-label="Pan" aria-valuetext={panText(v)}
       title={'Pan · drag sideways · double-click to centre · Shift for fine steps' + (auto ? '\nThis track has a pan automation lane, which takes over during playback.' : '')}>
       <i style={{ left: (50 + Math.min(0, v) * 50).toFixed(1) + '%', width: (Math.abs(v) * 50).toFixed(1) + '%' }} /><b>Pan</b><span>{panText(v)}</span>
     </div>
@@ -169,13 +169,13 @@ function Strip({ t, tracks, buses, sel, bus, onHover, sendsRef }: {
     const f = feeders(tracks, t);
     return (
       <div key={b?.id || 'master'} className={'snd self' + (bus && b && b.id === bus ? ' hl' : '')} data-bus={b?.id}
-        style={b ? ({ '--bc': b.color || '#4cc3ff' } as CSSProperties) : undefined} title={feedTitle(t, f)}>
+        style={b ? ({ '--bc': b.color || 'var(--cyan)' } as CSSProperties) : undefined} title={feedTitle(t, f)}>
         <b>◂ {feedText(f)}</b>
       </div>
     );
   };
   return (
-    <div ref={ref} className={`strip k-${t.kind}` + (sel ? ' sel' : '')} data-track={t.id} style={{ '--tc': t.color || '#6b717c' } as CSSProperties}
+    <div ref={ref} className={`strip k-${t.kind}` + (sel ? ' sel' : '')} data-track={t.id} style={{ '--tc': t.color || 'var(--faint)' } as CSSProperties}
       onClick={() => selectTrack(t.id)}
       onPointerEnter={t.kind === 'bus' ? () => onHover(t.id) : undefined}
       onPointerLeave={t.kind === 'bus' ? () => onHover(null) : undefined}>
