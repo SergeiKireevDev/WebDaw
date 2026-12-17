@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ActionIcon, Avatar, Badge, Button, CopyButton, Divider, Group, Modal, NativeSelect, PasswordInput, Stack, Text, TextInput, Tooltip } from '@mantine/core';
 import { IconCheck, IconCopy, IconRefresh, IconX } from '@tabler/icons-react';
 import { navigate } from 'wouter/use-browser-location';
@@ -60,8 +60,8 @@ export function ContributorsModal({ pid, onChanged }: { pid: string; onChanged?:
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const me = useDaw((s) => s.me);
-  const reload = () => listMembers(pid).then((m) => { setMembers(m); setErr(''); }).catch((e) => setErr(errMsg(e)));
-  useEffect(() => { reload(); getProjectInfo(pid).then((i) => setName(i.name)).catch(() => {}); }, [pid]);
+  const reload = useCallback(() => listMembers(pid).then((m) => { setMembers(m); setErr(''); }).catch((e) => setErr(errMsg(e))), [pid]);
+  useEffect(() => { reload(); getProjectInfo(pid).then((i) => setName(i.name)).catch(() => {}); }, [pid, reload]);
   const mine = members ? myMember(members) : undefined;
   const owner = mine?.role === 'owner';
   const close = () => set({ sharing: null });

@@ -21,7 +21,7 @@ export function useShortcuts() {
       if (e.type !== 'keydown' || e.defaultPrevented || typing() || overlayOpen()) return;
       const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase(), s = get();
       if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
-      else if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(false); }
+      else if (mod && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(false); }
       else if (mod && k === 'y') { e.preventDefault(); redo(); }
       else if (mod && k === 'd') { e.preventDefault(); duplicateClip(); }
       // clips: copy, cut, paste. Text selected on the page keeps the browser's own copy.

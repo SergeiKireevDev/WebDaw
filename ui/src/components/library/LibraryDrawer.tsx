@@ -4,7 +4,7 @@ import { IconSearch } from '@tabler/icons-react';
 import type { Sample } from '../../api/client';
 import { set, useDaw } from '../../state/store';
 import { cmd, nowTick, track } from '../../state/actions';
-import { listSamples, useSampleInProject } from '../../state/session';
+import { listSamples, copySampleIntoProject } from '../../state/session';
 import { meter, PPQ } from '../../lib/util';
 import { errMsg, toast } from '../../lib/ui';
 import { DropZone, uploadFiles } from './LibraryPage';
@@ -24,7 +24,7 @@ export function sampleTargets() {
 export async function placeSample(sample: Sample, how: 'clip' | 'sampler') {
   const s = useDaw.getState(); const t = track(s.sel.track); if (!t || !s.pid || !s.project) return;
   try {
-    const { path } = await useSampleInProject(s.pid, sample);
+    const { path } = await copySampleIntoProject(s.pid, sample);
     if (how === 'clip') {
       const m = meter(s.project); const start = Math.round(nowTick() / m.bar) * m.bar;
       const r = await cmd({ cmd: 'add_audio_clip', track: t.id, path, start: start / PPQ });

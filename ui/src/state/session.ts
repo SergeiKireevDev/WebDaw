@@ -67,7 +67,7 @@ export const deleteSample = (sid: string) => ok(client.DELETE('/api/samples/{sid
 export const samplePeaks = (sid: string) => ok(client.GET('/api/samples/{sid}/peaks', { params: { path: { sid } } }));
 export const sampleAudioUrl = (sid: string) => `/api/samples/${encodeURIComponent(sid)}/audio`;
 /** Copy a library sample into the open project; returns its path there. */
-export const useSampleInProject = (pid: string, sample: Sample) => ok(client.POST('/api/projects/{pid}/library', { params: { path: { pid } }, body: { sample_id: sample.id } }));
+export const copySampleIntoProject = (pid: string, sample: Sample) => ok(client.POST('/api/projects/{pid}/library', { params: { path: { pid } }, body: { sample_id: sample.id } }));
 
 // ------------------------------------------------------------------ editor
 /** Open a project in the editor: load its song and details, and connect to it live. */

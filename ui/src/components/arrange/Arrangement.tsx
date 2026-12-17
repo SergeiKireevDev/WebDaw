@@ -90,6 +90,9 @@ function HScroll({ width }: { width: () => number }) {
     const total = Math.max(songEnd(p) / PPQ * s.view.ppb + w * 0.5, s.view.scrollX + w);
     return { w, total, left: s.view.scrollX / total * w, width: Math.max(28, w / total * w) };
   };
+  // the pointer listeners are added once; they read the latest metrics (the header's width
+  // changes between the phone and desktop layouts)
+  const latest = useRef(metrics); latest.current = metrics;
   useEffect(() => {
     const update = () => {
       const t = thumb.current; if (!t) return; const m = metrics();
@@ -102,7 +105,7 @@ function HScroll({ width }: { width: () => number }) {
   useEffect(() => {
     const b = bar.current!, th = thumb.current!; let grab: { x: number; scroll: number; total: number; w: number } | null = null;
     const down = (e: PointerEvent) => {
-      const m = metrics(); const x = e.clientX - b.getBoundingClientRect().left;
+      const m = latest.current(); const x = e.clientX - b.getBoundingClientRect().left;
       if (e.target !== th) { scrollTimeline(get().view.scrollX + (x < m.left ? -1 : 1) * m.w * 0.85); return; }
       grab = { x: e.clientX, scroll: get().view.scrollX, total: m.total, w: m.w }; th.setPointerCapture(e.pointerId); th.classList.add('drag');
     };

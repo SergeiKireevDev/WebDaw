@@ -32,6 +32,12 @@ let pendingReveal: Note[] | null = null;
 let applyReveal: (() => void) | null = null;
 registerRevealNotes((notes) => { pendingReveal = notes.length ? notes : null; applyReveal?.(); bumpRedraw(); });
 
+/** The note under the pointer is part of a selection of two or more. */
+type At = { note?: Note | null; st: RollState };
+const inGroup = (h: At) => !!h.note && R.sel.has(nkey(h.note)) && chosen(h.st).length > 1;
+/** Remove the note under the pointer, or the whole selection when it is one of the selected. */
+const removeNote = (h: At) => { deleteNotes(h.st, R.sel.has(nkey(h.note!)) ? chosen(h.st) : [h.note!]); bumpRedraw(); };
+
 export function PianoRoll() {
   const mobile = useDaw((s) => s.mobile);
   const [grid, setGrid] = useState(String(R.grid));
@@ -183,9 +189,6 @@ export function PianoRoll() {
   };
   type Hit = NonNullable<ReturnType<typeof locate>>;
   // the note under the pointer is part of a selection of two or more
-  const inGroup = (h: Hit) => !!h.note && R.sel.has(nkey(h.note)) && chosen(h.st).length > 1;
-  // removing a selected note removes the whole selection
-  const removeNote = (h: Hit) => { deleteNotes(h.st, R.sel.has(nkey(h.note!)) ? chosen(h.st) : [h.note!]); draw(); };
 
   useEffect(() => {
     const c = cvRef.current!, wrap = wrapRef.current!;

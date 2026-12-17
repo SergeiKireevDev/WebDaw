@@ -425,6 +425,8 @@ describe('peaks, render, import', () => {
     set({ sel: { track: 'vox', clip: null } });
     let picker: HTMLInputElement | null = null;
     const orig = HTMLInputElement.prototype.click;
+    // keep the file input the app clicks, instead of opening a file chooser
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
     HTMLInputElement.prototype.click = function (this: HTMLInputElement) { if (this.type === 'file') picker = this; else orig.call(this); };
     try {
       A.importAudio();

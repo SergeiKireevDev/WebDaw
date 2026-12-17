@@ -50,7 +50,10 @@ export async function upload(name: string, body: Blob | ArrayBuffer): Promise<{ 
 }
 
 /** Apply commands as one undo step. Returns the results array, or null on error (shown as a notification). */
-export async function cmd(...commands: Record<string, unknown>[]): Promise<any[] | null> {
+/** What a command reports back: the ids of what it created (a clip, a track, a device…). */
+export type CommandResult = { clip?: string; track?: string; device?: string; [key: string]: unknown };
+
+export async function cmd(...commands: Record<string, unknown>[]): Promise<CommandResult[] | null> {
   try {
     const r = await ok(client.POST('/api/projects/{pid}/commands', { ...inProject(), body: { commands } }));
     await fetchProject();
@@ -334,7 +337,7 @@ export async function addTrack(kind: 'synth' | 'drums' | 'audio' | 'bus', preset
   const names = { synth: preset ? preset.replace(/_/g, ' ') : 'Synth', drums: 'Drums', audio: 'Audio', bus: 'Bus' };
   const c: Record<string, unknown> = { cmd: 'add_track', name: names[kind].replace(/\b\w/g, (ch) => ch.toUpperCase()) };
   if (kind === 'audio' || kind === 'bus') c.kind = kind; else { c.instrument = kind; if (preset) c.preset = preset; }
-  const res = await cmd(c); if (res) selectTrack(res[0].track);
+  const res = await cmd(c); if (res?.[0]?.track) selectTrack(res[0].track);
 }
 export async function renameTrack(t: Track) {
   const n = await askText('Rename track', 'Track name', t.name);
@@ -373,20 +376,20 @@ export async function pasteClip(at: number | null = null, trackId: string | null
   const r = await cmd({ cmd: 'paste_clip', track: t.id, start: start / PPQ, data: cb.clip });
   if (!r) return;
   live.roll.notes = null;
-  set({ sel: { track: t.id, clip: r[0].clip } });
+  set({ sel: { track: t.id, clip: r[0]?.clip ?? null } });
   // the playhead moves to the end of the pasted clip, so pasting again continues from there
   if (at === null && !get().playing) await seek(start + cb.clip.length);
 }
 export async function duplicateClip() {
   const [, c] = findClip(get().sel.clip); if (!c) return;
   const r = await cmd({ cmd: 'duplicate_clip', clip: c.id, start: (c.start + c.length) / PPQ });
-  if (r) selectClip(r[0].clip);
+  if (r?.[0]?.clip) selectClip(r[0].clip);
 }
 export async function addClipAt(t: Track, tick: number) {
   if (t.kind !== 'instrument') { toast(t.kind === 'audio' ? 'Audio clips come from a WAV file: use “Import audio” in the command palette, or record.' : 'Clips go on instrument or audio tracks.'); return; }
   const m = meter(get().project!); const start = Math.floor(tick / m.bar) * m.bar;
   const res = await cmd({ cmd: 'add_clip', track: t.id, start: start / PPQ, length: (m.bar * 4) / PPQ });
-  if (res) { selectClip(res[0].clip); setTab('roll'); }
+  if (res?.[0]?.clip) { selectClip(res[0].clip); setTab('roll'); }
 }
 
 // ------------------------------------------------------------------ peaks
@@ -467,14 +470,14 @@ export async function stopRecord() {
     const name = `take-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.wav`;
     const d = await upload(name, encodeWav(rec.chunks, rec.frames, sr));
     const r = await cmd({ cmd: 'add_audio_clip', track: rec.track, path: d.path, start: (rec.startTick || 0) / PPQ });
-    if (r) { selectClip(r[0].clip); setTab('roll'); toast(h(Fragment, null, `Recorded ${(rec.frames / sr).toFixed(1)} s to `, h('b', null, d.path), '. Alt-drag the clip to nudge its timing if needed.')); }
+    if (r?.[0]?.clip) { selectClip(r[0].clip); setTab('roll'); toast(h(Fragment, null, `Recorded ${(rec.frames / sr).toFixed(1)} s to `, h('b', null, d.path), '. Alt-drag the clip to nudge its timing if needed.')); }
   } catch (e) { toast('Saving the recording failed: ' + errMsg(e), 'err', 8000); }
   rec.chunks = [];
 }
 
 // -------------------------------------------------------------- MIDI input
 export async function enableMidi() {
-  const nav = navigator as Navigator & { requestMIDIAccess?: () => Promise<any> };
+  const nav = navigator as Navigator & { requestMIDIAccess?: () => Promise<MIDIAccess> };
   if (!nav.requestMIDIAccess) { toast('This browser has no Web MIDI support.', 'err'); return; }
   try {
     const access: MIDIAccess = await nav.requestMIDIAccess();
