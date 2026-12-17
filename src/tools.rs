@@ -326,7 +326,7 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
             let m = p.meter();
             let audio_secs = r.frames.len() as f64 / r.sample_rate as f64;
             let text = format!(
-                "rendered {}..{} to renders/{} ({} Hz, {}, {}x oversampled) in {:.2}s ({:.0}x real time)\nfile: {}\nurl: /renders/{}\n{}",
+                "rendered {}..{} to renders/{} ({} Hz, {}, {}x oversampled) in {:.2}s ({:.0}x real time)\nfile: {}\nurl: {}/renders/{}\n{}",
                 format_pos(from, m),
                 format_pos(to, m),
                 file,
@@ -336,11 +336,13 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
                 elapsed,
                 audio_secs / elapsed.max(1e-6),
                 dir.join(&file).display(),
+                app.base,
                 file,
                 stats_text(&a)
             );
-            app.emit(json!({"type": "render", "file": file, "url": format!("/renders/{file}"), "actor": actor}));
-            Ok(ToolOut { text, json: Some(json!({"file": file, "url": format!("/renders/{file}"), "path": dir.join(&file).display().to_string(), "seconds": elapsed, "analysis": a})), image: None })
+            let url = format!("{}/renders/{file}", app.base);
+            app.emit(json!({"type": "render", "file": file, "url": url, "actor": actor}));
+            Ok(ToolOut { text, json: Some(json!({"file": file, "url": url, "path": dir.join(&file).display().to_string(), "seconds": elapsed, "analysis": a})), image: None })
         }
         "analyze" => {
             let p = app.project();

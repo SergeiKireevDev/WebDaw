@@ -75,7 +75,6 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { id: "authConfig", method: "GET", path: "/auth/config", schemes: &[] },
     Operation { id: "googleLogin", method: "GET", path: "/auth/google/login", schemes: &[] },
     Operation { id: "googleCallback", method: "GET", path: "/auth/google/callback", schemes: &[] },
-    Operation { id: "devLogin", method: "POST", path: "/auth/dev", schemes: &[] },
     Operation { id: "logout", method: "POST", path: "/auth/logout", schemes: &[] },
     Operation { id: "me", method: "GET", path: "/api/me", schemes: &[Scheme::Session] },
     Operation { id: "listProjects", method: "GET", path: "/api/projects", schemes: &[Scheme::Session] },
@@ -130,10 +129,8 @@ pub const OPERATIONS: &[Operation] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthConfig {
-    /// Google sign-in is configured on this server.
+    /// Signing in with Google is configured on this server (the only way to sign in).
     pub google: bool,
-    /// The development sign-in is enabled (never in production).
-    pub dev: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -301,6 +298,12 @@ pub struct Commands {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Check the commands without applying them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    /// Refuse the batch if the song has changed since this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,6 +311,8 @@ pub struct CommandResults {
     pub results: Vec<JsonObject>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -442,13 +447,6 @@ pub struct ReactionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Error {
     pub error: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DevLogin {
-    pub email: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
 }
 
 // --------------------------------------------------------------- parameters
@@ -783,9 +781,6 @@ pub trait Api: Send + Sync + 'static {
     /// `GET /auth/google/callback`: Where Google sends the browser back; sets the session cookie.
     fn google_callback(&self, params: GoogleCallbackParams, request: Request) -> impl Future<Output = Response> + Send;
 
-    /// `POST /auth/dev`: Sign in as any email (only when the server runs with --dev-login).
-    fn dev_login(&self, request: Request) -> impl Future<Output = Response> + Send;
-
     /// `POST /auth/logout`: Sign out (ends this session).
     fn logout(&self, request: Request) -> impl Future<Output = Response> + Send;
 
@@ -937,7 +932,6 @@ pub fn router<A: Api>(api: Arc<A>) -> Router {
         .route("/auth/config", get(h_auth_config::<A>))
         .route("/auth/google/login", get(h_google_login::<A>))
         .route("/auth/google/callback", get(h_google_callback::<A>))
-        .route("/auth/dev", post(h_dev_login::<A>))
         .route("/auth/logout", post(h_logout::<A>))
         .route("/api/me", get(h_me::<A>))
         .route("/api/projects", get(h_list_projects::<A>).post(h_create_project::<A>))
@@ -984,7 +978,7 @@ pub fn router<A: Api>(api: Arc<A>) -> Router {
 async fn h_auth_config<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let _ = body;
     match api.auth_config(req).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -995,8 +989,8 @@ async fn h_auth_config<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_google_login<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let params: GoogleLoginParams = match Query::<GoogleLoginParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.google_login(params, request).await
@@ -1005,26 +999,17 @@ async fn h_google_login<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_google_callback<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let params: GoogleCallbackParams = match Query::<GoogleCallbackParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.google_callback(params, request).await
 }
 
-async fn h_dev_login<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
-    let (mut parts, body) = request.into_parts();
-    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let request = Request::from_parts(parts, body);
-    let _ = req;
-    api.dev_login(request).await
-}
-
 async fn h_logout<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.logout(request).await
@@ -1033,7 +1018,7 @@ async fn h_logout<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respon
 async fn h_me<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.me(who, req).await {
@@ -1045,7 +1030,7 @@ async fn h_me<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
 async fn h_list_projects<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.list_projects(who, req).await {
@@ -1057,7 +1042,7 @@ async fn h_list_projects<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_create_project<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: NewProject = match Json::<NewProject>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
@@ -1070,10 +1055,10 @@ async fn h_create_project<A: Api>(State(api): State<Arc<A>>, request: Request) -
 async fn h_get_project_info<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetProjectInfoParams = match Query::<GetProjectInfoParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_project_info(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1084,10 +1069,10 @@ async fn h_get_project_info<A: Api>(State(api): State<Arc<A>>, request: Request)
 async fn h_update_project<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: UpdateProjectParams = match Query::<UpdateProjectParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: ProjectPatch = match Json::<ProjectPatch>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.update_project(who, req, params, body).await {
@@ -1099,10 +1084,10 @@ async fn h_update_project<A: Api>(State(api): State<Arc<A>>, request: Request) -
 async fn h_delete_project<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: DeleteProjectParams = match Query::<DeleteProjectParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.delete_project(who, req, params).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1113,10 +1098,10 @@ async fn h_delete_project<A: Api>(State(api): State<Arc<A>>, request: Request) -
 async fn h_list_members<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: ListMembersParams = match Query::<ListMembersParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.list_members(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1127,10 +1112,10 @@ async fn h_list_members<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_add_member<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: AddMemberParams = match Query::<AddMemberParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: NewMember = match Json::<NewMember>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.add_member(who, req, params, body).await {
@@ -1142,11 +1127,11 @@ async fn h_add_member<A: Api>(State(api): State<Arc<A>>, request: Request) -> Re
 async fn h_update_member<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: UpdateMemberParams = match Query::<UpdateMemberParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.mid = path_map.get("mid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: MemberPatch = match Json::<MemberPatch>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.update_member(who, req, params, body).await {
@@ -1158,11 +1143,11 @@ async fn h_update_member<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_remove_member<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RemoveMemberParams = match Query::<RemoveMemberParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.mid = path_map.get("mid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.remove_member(who, req, params).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1173,10 +1158,10 @@ async fn h_remove_member<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_get_agent_token<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetAgentTokenParams = match Query::<GetAgentTokenParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_agent_token(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1187,10 +1172,10 @@ async fn h_get_agent_token<A: Api>(State(api): State<Arc<A>>, request: Request) 
 async fn h_rotate_agent_token<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RotateAgentTokenParams = match Query::<RotateAgentTokenParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.rotate_agent_token(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1201,10 +1186,10 @@ async fn h_rotate_agent_token<A: Api>(State(api): State<Arc<A>>, request: Reques
 async fn h_use_sample<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: UseSampleParams = match Query::<UseSampleParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: SampleUse = match Json::<SampleUse>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.use_sample(who, req, params, body).await {
@@ -1216,7 +1201,7 @@ async fn h_use_sample<A: Api>(State(api): State<Arc<A>>, request: Request) -> Re
 async fn h_list_samples<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.list_samples(who, req).await {
@@ -1228,10 +1213,10 @@ async fn h_list_samples<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_upload_sample<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let params: UploadSampleParams = match Query::<UploadSampleParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     if params.name.is_empty() { return ApiError::bad_request("the query parameter \"name\" is required").into_response(); }
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body = match Bytes::from_request(request, &()).await { Ok(b) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.upload_sample(who, req, params, body).await {
@@ -1243,10 +1228,10 @@ async fn h_upload_sample<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_rename_sample<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RenameSampleParams = match Query::<RenameSampleParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.sid = path_map.get("sid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: SamplePatch = match Json::<SamplePatch>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.rename_sample(who, req, params, body).await {
@@ -1258,10 +1243,10 @@ async fn h_rename_sample<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_delete_sample<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: DeleteSampleParams = match Query::<DeleteSampleParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.sid = path_map.get("sid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.delete_sample(who, req, params).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1272,10 +1257,10 @@ async fn h_delete_sample<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_sample_audio<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: SampleAudioParams = match Query::<SampleAudioParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.sid = path_map.get("sid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.sample_audio(who, params, request).await
@@ -1284,10 +1269,10 @@ async fn h_sample_audio<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_sample_peaks<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: SamplePeaksParams = match Query::<SamplePeaksParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.sid = path_map.get("sid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.sample_peaks(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1298,10 +1283,10 @@ async fn h_sample_peaks<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_get_state<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetStateParams = match Query::<GetStateParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_state(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1312,10 +1297,10 @@ async fn h_get_state<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_get_summary<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetSummaryParams = match Query::<GetSummaryParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.get_summary(who, params, request).await
@@ -1324,10 +1309,10 @@ async fn h_get_summary<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_read_item<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: ReadItemParams = match Query::<ReadItemParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.read_item(who, params, request).await
@@ -1336,10 +1321,10 @@ async fn h_read_item<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_get_history<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetHistoryParams = match Query::<GetHistoryParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_history(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1350,10 +1335,10 @@ async fn h_get_history<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_apply_commands<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: ApplyCommandsParams = match Query::<ApplyCommandsParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Commands = match Json::<Commands>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.apply_commands(who, req, params, body).await {
@@ -1365,10 +1350,10 @@ async fn h_apply_commands<A: Api>(State(api): State<Arc<A>>, request: Request) -
 async fn h_undo<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: UndoParams = match Query::<UndoParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Option<UndoRequest> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.undo(who, req, params, body).await {
@@ -1380,10 +1365,10 @@ async fn h_undo<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response
 async fn h_redo<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RedoParams = match Query::<RedoParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Option<UndoRequest> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.redo(who, req, params, body).await {
@@ -1395,10 +1380,10 @@ async fn h_redo<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response
 async fn h_transport<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: TransportParams = match Query::<TransportParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: TransportRequest = match Json::<TransportRequest>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.transport(who, req, params, body).await {
@@ -1410,10 +1395,10 @@ async fn h_transport<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_play_note<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: PlayNoteParams = match Query::<PlayNoteParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: NoteRequest = match Json::<NoteRequest>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.play_note(who, req, params, body).await {
@@ -1425,10 +1410,10 @@ async fn h_play_note<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_render<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RenderParams = match Query::<RenderParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Option<JsonObject> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.render(who, req, params, body).await {
@@ -1440,10 +1425,10 @@ async fn h_render<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respon
 async fn h_analyze<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: AnalyzeParams = match Query::<AnalyzeParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Option<JsonObject> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.analyze(who, req, params, body).await {
@@ -1455,11 +1440,11 @@ async fn h_analyze<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respo
 async fn h_run_tool<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: RunToolParams = match Query::<RunToolParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.name = path_map.get("name").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: Option<JsonObject> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.run_tool(who, req, params, body).await {
@@ -1471,10 +1456,10 @@ async fn h_run_tool<A: Api>(State(api): State<Arc<A>>, request: Request) -> Resp
 async fn h_get_image<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetImageParams = match Query::<GetImageParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.get_image(who, params, request).await
@@ -1483,11 +1468,11 @@ async fn h_get_image<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_upload_audio<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: UploadAudioParams = match Query::<UploadAudioParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     if params.name.is_empty() { return ApiError::bad_request("the query parameter \"name\" is required").into_response(); }
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body = match Bytes::from_request(request, &()).await { Ok(b) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.upload_audio(who, req, params, body).await {
@@ -1499,11 +1484,11 @@ async fn h_upload_audio<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_get_peaks<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetPeaksParams = match Query::<GetPeaksParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     if params.path.is_empty() { return ApiError::bad_request("the query parameter \"path\" is required").into_response(); }
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_peaks(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1514,11 +1499,11 @@ async fn h_get_peaks<A: Api>(State(api): State<Arc<A>>, request: Request) -> Res
 async fn h_get_render_file<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetRenderFileParams = match Query::<GetRenderFileParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.file = path_map.get("file").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.get_render_file(who, params, request).await
@@ -1527,10 +1512,10 @@ async fn h_get_render_file<A: Api>(State(api): State<Arc<A>>, request: Request) 
 async fn h_get_webhook<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: GetWebhookParams = match Query::<GetWebhookParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.get_webhook(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1541,10 +1526,10 @@ async fn h_get_webhook<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_set_webhook<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: SetWebhookParams = match Query::<SetWebhookParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: WebhookSet = match Json::<WebhookSet>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.set_webhook(who, req, params, body).await {
@@ -1556,10 +1541,10 @@ async fn h_set_webhook<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_list_comments<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: ListCommentsParams = match Query::<ListCommentsParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let _ = body;
     match api.list_comments(who, req, params).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1570,10 +1555,10 @@ async fn h_list_comments<A: Api>(State(api): State<Arc<A>>, request: Request) ->
 async fn h_post_comment<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: PostCommentParams = match Query::<PostCommentParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: NewComment = match Json::<NewComment>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.post_comment(who, req, params, body).await {
@@ -1585,11 +1570,11 @@ async fn h_post_comment<A: Api>(State(api): State<Arc<A>>, request: Request) -> 
 async fn h_react<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: ReactParams = match Query::<ReactParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.cid = path_map.get("cid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let body: ReactionRequest = match Json::<ReactionRequest>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.react(who, req, params, body).await {
@@ -1601,10 +1586,10 @@ async fn h_react<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respons
 async fn h_react_with_key<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let mut params: ReactWithKeyParams = match Query::<ReactWithKeyParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
     params.cid = path_map.get("cid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
     let request = Request::from_parts(parts, body);
     let body: ReactionRequest = match Json::<ReactionRequest>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.react_with_key(req, params, body).await {
@@ -1616,10 +1601,10 @@ async fn h_react_with_key<A: Api>(State(api): State<Arc<A>>, request: Request) -
 async fn h_socket<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: SocketParams = match Query::<SocketParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.socket(who, params, request).await
@@ -1628,10 +1613,10 @@ async fn h_socket<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respon
 async fn h_mcp<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Agent, Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let mut params: McpParams = match Query::<McpParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
     params.pid = path_map.get("pid").cloned().unwrap_or_default();
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
-    let who = match api.authenticate(&req, &[Scheme::Agent, Scheme::Session]).await { Ok(w) => w, Err(e) => return e.into_response() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.mcp(who, params, request).await
@@ -1640,7 +1625,7 @@ async fn h_mcp<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response 
 async fn h_get_devices<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let _ = body;
     match api.get_devices(req).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
@@ -1651,8 +1636,8 @@ async fn h_get_devices<A: Api>(State(api): State<Arc<A>>, request: Request) -> R
 async fn h_describe<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let params: DescribeParams = match Query::<DescribeParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.describe(params, request).await
@@ -1661,7 +1646,7 @@ async fn h_describe<A: Api>(State(api): State<Arc<A>>, request: Request) -> Resp
 async fn h_llms_txt<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.llms_txt(request).await
@@ -1670,7 +1655,7 @@ async fn h_llms_txt<A: Api>(State(api): State<Arc<A>>, request: Request) -> Resp
 async fn h_openapi_json<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
-    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.openapi_json(request).await

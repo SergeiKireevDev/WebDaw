@@ -111,31 +111,12 @@
       "AuthConfig": {
         "type": "object",
         "required": [
-          "google",
-          "dev"
+          "google"
         ],
         "properties": {
           "google": {
             "type": "boolean",
-            "description": "Google sign-in is configured on this server."
-          },
-          "dev": {
-            "type": "boolean",
-            "description": "The development sign-in is enabled (never in production)."
-          }
-        }
-      },
-      "DevLogin": {
-        "type": "object",
-        "required": [
-          "email"
-        ],
-        "properties": {
-          "email": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
+            "description": "Signing in with Google is configured on this server (the only way to sign in)."
           }
         }
       },
@@ -465,6 +446,14 @@
           },
           "actor": {
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Check the commands without applying them."
+          },
+          "expected_revision": {
+            "type": "integer",
+            "description": "Refuse the batch if the song has changed since this revision."
           }
         }
       },
@@ -483,6 +472,9 @@
           },
           "revision": {
             "type": "integer"
+          },
+          "dry_run": {
+            "type": "boolean"
           }
         }
       },
@@ -803,45 +795,9 @@
         ],
         "responses": {
           "302": {
-            "description": "Back to the app, signed in."
+            "description": "Back to the app: signed in, or with ?auth_error=<why> when signing in failed (cancelled, expired link, unverified email…)."
           },
           "400": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": []
-      }
-    },
-    "/auth/dev": {
-      "post": {
-        "operationId": "devLogin",
-        "tags": [
-          "auth"
-        ],
-        "summary": "Sign in as any email (only when the server runs with --dev-login).",
-        "x-raw": true,
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DevLogin"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Signed in",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/User"
-                }
-              }
-            }
-          },
-          "404": {
             "$ref": "#/components/responses/Error"
           }
         },

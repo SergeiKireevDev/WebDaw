@@ -51,23 +51,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/auth/dev": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Sign in as any email (only when the server runs with --dev-login). */
-        post: operations["devLogin"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/auth/logout": {
         parameters: {
             query?: never;
@@ -797,14 +780,8 @@ export interface components {
             error: string;
         };
         AuthConfig: {
-            /** @description Google sign-in is configured on this server. */
+            /** @description Signing in with Google is configured on this server (the only way to sign in). */
             google: boolean;
-            /** @description The development sign-in is enabled (never in production). */
-            dev: boolean;
-        };
-        DevLogin: {
-            email: string;
-            name?: string;
         };
         User: {
             id: string;
@@ -901,12 +878,17 @@ export interface components {
             }[];
             label?: string;
             actor?: string;
+            /** @description Check the commands without applying them. */
+            dry_run?: boolean;
+            /** @description Refuse the batch if the song has changed since this revision. */
+            expected_revision?: number;
         };
         CommandResults: {
             results: {
                 [key: string]: unknown;
             }[];
             revision?: number;
+            dry_run?: boolean;
         };
         UndoRequest: {
             actor?: string;
@@ -1064,7 +1046,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Back to the app, signed in. */
+            /** @description Back to the app: signed in, or with ?auth_error=<why> when signing in failed (cancelled, expired link, unverified email…). */
             302: {
                 headers: {
                     [name: string]: unknown;
@@ -1072,31 +1054,6 @@ export interface operations {
                 content?: never;
             };
             400: components["responses"]["Error"];
-        };
-    };
-    devLogin: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DevLogin"];
-            };
-        };
-        responses: {
-            /** @description Signed in */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["User"];
-                };
-            };
-            404: components["responses"]["Error"];
         };
     };
     logout: {

@@ -28,32 +28,57 @@ Current limitations:
 
 ## Overview
 
-A digital audio workstation that runs as a server. People use it in the browser; agents use
-it through MCP, REST or the command line. Both go through the same command bus, so anything
-one can do the other can do, and every change is one undoable, attributed step.
+A digital audio workstation that runs as a server. People sign in with Google and work in the
+browser on projects they own or contribute to; agents use a project through MCP, REST or the
+command line with its agent token. Both go through the same command bus, so anything one can do
+the other can do, and every change is one undoable, attributed step.
 
-One Rust binary (`daw`), no database, no JavaScript build step. A project is a folder.
+One Rust binary (`daw`). A song is a folder; accounts, sharing and sample libraries are in one
+SQLite file beside the songs. The HTTP API is described by `api/openapi.yaml`, from which the
+server's routes and the web UI's client types are generated (`node api/generate.mjs`); a
+running server serves it at `/openapi.json`, readable at `/docs/api/`.
 
 ## Run it
 
 ```sh
 cargo build --release
-./target/release/daw serve --project projects/neon-drive --port 7890
+(cd ui && npm ci && npm run build)
+GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… \
+  ./target/release/daw serve --data data --port 7890 --public-url https://daw.example.com
 ```
 
-A project folder that does not exist yet is created empty. The server prints the address and
-an access token (also stored in `<project>/.token`). Open
-`http://127.0.0.1:7890/?token=<token>`. To get a song to play, let the example compose one
-through the agent tools:
+- **Sign-in** is Google's OAuth 2.0 flow. Create an OAuth client (type "Web application") in the
+  Google Cloud console and add `<public-url>/auth/google/callback` to its authorized redirect
+  URIs. The id and secret come from `$GOOGLE_CLIENT_ID` / `$GOOGLE_CLIENT_SECRET` or
+  `--oauth-client-id` / `--oauth-client-secret`.
+- **Data** (`--data`, default `./data`): `daw.sqlite` (users, sessions, projects, contributors,
+  invitations, sample libraries), `projects/<id>/` (each song, in the folder format below) and
+  `samples/<user>/`. A project is loaded when someone opens it and closed after ten idle minutes.
+- **Projects** have one owner and any number of editors. The owner adds contributors by email;
+  someone who has never signed in is invited and becomes a contributor on first sign-in.
+- **Samples**: each person has a library of WAV files; using one in a project copies it into the
+  project, so every contributor hears it.
+
+Without Google credentials, sign in through `tools/fake-google`, a stand-in for Google's
+sign-in for demos (no passwords: never where real sign-in matters):
 
 ```sh
-python3 examples/neon_drive.py --url http://127.0.0.1:7890 --project projects/neon-drive
+cargo run --release -p fake-google -- --port 8099 --public-url https://fake.example.com &
+./target/release/daw serve --public-url https://daw.example.com \
+  --oauth-client-id web-daw-demo --oauth-client-secret web-daw-demo-secret \
+  --oauth-auth-url https://fake.example.com/o/oauth2/v2/auth \
+  --oauth-token-url http://127.0.0.1:8099/token --oauth-userinfo-url http://127.0.0.1:8099/v1/userinfo
 ```
 
-`projects/` and `assets/` are ignored by git: songs, samples and renders stay local. The other
-scripts in `examples/` expect sample folders that are not in the repository.
+The auth URL is where browsers go; the token and userinfo URLs are called by the server. Locally,
+all three can be `http://127.0.0.1:8099/…` with `--public-url http://127.0.0.1:7890`.
 
-Render without a server:
+A project folder from before (or one composed with the examples) is brought in with
+`daw import projects/neon-drive --owner you@example.com`; it is yours at your next sign-in.
+
+`projects/`, `data/` and `assets/` are ignored by git: songs, samples and renders stay local.
+
+Render a project folder without a server:
 
 ```sh
 ./target/release/daw render --project projects/neon-drive --out neon.wav --oversample 2 --bits 24
@@ -61,12 +86,15 @@ Render without a server:
 
 ## Connect an agent
 
+Every project has an agent token, shown in its Agents tab (the owner can replace it). For
+project `<id>`:
+
 | Way in | How |
 |---|---|
-| MCP over HTTP | `claude mcp add --transport http web-daw "http://127.0.0.1:7890/mcp?actor=claude" --header "Authorization: Bearer <token>"` |
-| MCP over stdio | `daw mcp --url http://127.0.0.1:7890 --token <token> --actor my-agent` |
-| REST | `POST /api/tool/<name>` with a JSON body and `Authorization: Bearer <token>` |
-| Command line | `daw call <tool> '<json>'` |
+| MCP over HTTP | `claude mcp add --transport http web-daw "https://daw.example.com/mcp/<id>?actor=claude" --header "Authorization: Bearer <token>"` |
+| MCP over stdio | `daw mcp --url https://daw.example.com --project <id> --token <token> --actor my-agent` |
+| REST | `POST /api/projects/<id>/tool/<name>` with a JSON body and `Authorization: Bearer <token>` |
+| Command line | `daw call <tool> '<json>' --project <id> --token <token>` |
 
 Ten tools: `get_project`, `read`, `describe`, `apply`, `undo`, `redo`, `transport`, `render`,
 `analyze`, `screenshot`. An agent that knows nothing starts with `describe` (or `GET /llms.txt`);
@@ -74,11 +102,12 @@ every command documents its fields and carries an example, and errors say what w
 and suggest the nearest valid name.
 
 ```sh
-daw call apply '{"commands":[
+export DAW_TOKEN=<token>
+daw call apply --project <id> '{"commands":[
   {"cmd":"add_track","name":"Bass","preset":"saw_bass"},
   {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"4b","loop":"1b",
    "pattern":{"step":"1/8","A1":"x.x.x.x."}}]}'
-daw call render '{}'      # writes a WAV and returns loudness, peaks, band balance
+daw call render --project <id> '{}'      # writes a WAV and returns loudness, peaks, band balance
 ```
 
 `examples/neon_drive.py` composes, mixes and renders a full synthwave track this way.
@@ -129,7 +158,7 @@ daw call render '{}'      # writes a WAV and returns loudness, peaks, band balan
 
 ## Live device data
 
-The WebSocket (`/api/ws`) carries two extra message types that the device panels use. Neither
+The project's WebSocket (`/api/projects/<id>/ws`) carries two extra message types that the device panels use. Neither
 changes the project.
 
 - `{"type":"probe","devices":[{"id":"bass/eq","fft":true}]}` asks the server to watch devices.
@@ -156,15 +185,16 @@ the loop and (when the song is not playing) the playhead as they were, opens the
 target lives in and picks the target out (the notes are selected again, the knob or device
 flashes, the automation lane opens). What has been deleted since is named; the rest is restored.
 
-The address comes from `daw serve --webhook URL`, then `$DAW_WEBHOOK`, then the project's
-`.webhook` file. The first comment asks for it if none is set, and the dialog or
-`POST /api/webhook {"url": "…"}` changes it (an empty url turns comments off); both write
-`.webhook`. Agents can comment too: `POST /api/comment {"text", "target", "context", "actor"}`.
+Each project has its own address, kept in its folder's `.webhook` file. The first comment asks
+for it if none is set, and the dialog or `POST /api/projects/<id>/webhook {"url": "…"}` changes
+it (an empty url turns comments off). Agents can comment too:
+`POST /api/projects/<id>/comments {"text", "target", "context", "actor"}`.
 
 ```json
 {
-  "event": "comment", "id": "c19b0f3a2c41-7", "text": "too loud in the chorus", "author": "human", "time": 1796947200,
-  "project": {"name": "Neon Rain", "folder": "neon-rain", "revision": 212},
+  "event": "comment", "id": "c19b0f3a2c41-7", "text": "too loud in the chorus", "author": "Ada Lovelace", "time": 1796947200,
+  "reaction": {"url": "https://daw.example.com/hooks/projects/k3x9q2m7pa/comments/c19b0f3a2c41-7/reaction", "key": "…"},
+  "project": {"id": "k3x9q2m7pa", "name": "Neon Rain", "revision": 212},
   "target": {"kind": "clip", "label": "Clip “Bass A” on Bass, 5.1–9.1", "clip": "bass-a", "name": "Bass A",
              "track": "bass", "from": 16, "to": 32, "from_pos": "5.1", "to_pos": "9.1"},
   "context": {"playhead": 18.5, "tab": "roll", "selection": {"track": "bass", "clip": "bass-a", "loop": [16, 32]}},
@@ -174,10 +204,10 @@ The address comes from `daw serve --webhook URL`, then `$DAW_WEBHOOK`, then the 
 
 The receiver can react to a comment. The payload's `"reaction": {"url", "key"}` is an address
 on this server and a key for that one comment, so the receiver needs no token:
-`POST <url> {"reaction": "eyes", "key": "<key>", "actor": "claude"}`. With the token,
-`POST /api/comment/<id>/reaction {"reaction", "actor"}` does the same. `eyes` says someone
+`POST <url> {"reaction": "eyes", "key": "<key>", "actor": "claude"}`. With the agent token,
+`POST /api/projects/<id>/comments/<comment id>/reaction {"reaction", "actor"}` does the same. `eyes` says someone
 is looking at it, `cleared` that it has been dealt with; a comment has one reaction at a time,
-and open clients show it at once. `GET /api/comments` lists the comments with their target,
+and open clients show it at once. `GET /api/projects/<id>/comments` lists the comments with their target,
 context and reaction. The latest 200 are kept, in the project's `.comments.json` (not part of
 `project.json`, and ignored by git: it holds the reaction keys).
 
@@ -192,14 +222,12 @@ made the change through the DAW API as actor `claude`, reports it with the
 
 ```sh
 node scripts/comment-bridge.mjs     # prints the webhook address, http://127.0.0.1:7810/hook/<secret>
-daw serve --project projects/my-song --webhook "http://127.0.0.1:7810/hook/<secret>"
+# then set that address as the project's webhook (the comment dialog asks for it)
 ```
 
-The bridge works out which folder on this machine a comment's project lives in, and gives the
-session that path (with its `.token` and the server's address): the port in the comment's
-reaction address identifies the `daw serve` process that sent it, whose `--project` argument
-and working directory give the folder. Failing that it tries `projects/<folder>`. Either way
-the folder's `project.json` must carry the commented song's name.
+The bridge was written for the single-project server, which it found by port and `--project`
+argument; it has not been updated for project ids yet (the payload's `project.id`, and the
+project's folder `<data>/projects/<id>/` with its `.token`).
 
 The secret in the address is what lets a comment through, since a comment ends up as a prompt
 for an agent that can edit files; the bridge listens on 127.0.0.1 only. It reads Oyster's token
@@ -207,7 +235,7 @@ from `$OYSTER_TOKEN` or `~/oyster/.ui-token`; the header of the script lists the
 (port, model, workspace).
 
 `project` and the ids are there to look things up: the receiver is expected to read the
-project itself (the folder, or `GET /api/project`) at that revision.
+project itself (the folder, or `GET /api/projects/<id>/state`) at that revision.
 
 `target.kind` is one of `project`, `track`, `clip`, `notes` (with each note's pitch, start,
 length and velocity), `range`, `position`, `param`, `device`, `automation` or `control`.
@@ -218,11 +246,16 @@ shown in the dialog, which keeps the text.
 ## Tests
 
 ```sh
-cargo test --release                     # 23 tests
+cargo test --release --workspace         # engine, CLAP hosting, the HTTP API (signing in through tools/fake-google)
 node scripts/uitest.mjs "http://127.0.0.1:7899/?token=<token>" target/ui   # 97 browser checks
 ```
 
-The Rust tests measure the audio rather than only exercising code: render determinism,
+`tests/api.rs` runs the server end to end: Google sign-in through `tools/fake-google` (redirect,
+callback, forged state, unknown code, unverified email, expiry), projects and roles,
+invitations claimed on sign-in, agent tokens, sample libraries, the song endpoints, comments
+and their keyed reactions, the WebSocket, MCP, the UI's files and `/docs/api/`, and that every
+operation of the spec is routed. The audio tests measure the sound rather than only exercising
+code: render determinism,
 limiter ceiling, sample-accurate note starts, a latency-compensation null test, oscillator
 and saturator aliasing, the loudness meter against a reference, sidechain ducking, stems
 summing to the mix, time-stretch pitch and level, split clips nulling against the original,

@@ -183,15 +183,16 @@ const handlers = ops.map((o) => {
   lines.push('    let (mut parts, body) = request.into_parts();');
   lines.push('    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };');
   const hasParams = o.pathParams.length || o.queryParams.length;
+  // credentials first: a caller who may not use the operation learns nothing about its parameters
+  lines.push('    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };');
+  if (o.security.length) {
+    lines.push(`    let who = match api.authenticate(&req, &[${o.security.map((s) => schemeVariant[s]).join(', ')}]).await { Ok(w) => w, Err(e) => return e.into_response() };`);
+  }
   if (hasParams) {
     if (o.pathParams.length) lines.push(`    let mut params: ${o.P}Params = match Query::<${o.P}Params>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };`);
     else lines.push(`    let params: ${o.P}Params = match Query::<${o.P}Params>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };`);
     for (const p of o.pathParams) lines.push(`    params.${field(p.name)} = path_map.get("${p.name}").cloned().unwrap_or_default();`);
     for (const p of o.queryParams.filter((q) => q.required && resolve(q.schema).type === 'string')) lines.push(`    if params.${field(p.name)}.is_empty() { return ApiError::bad_request("the query parameter \\"${p.name}\\" is required").into_response(); }`);
-  }
-  lines.push('    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map };');
-  if (o.security.length) {
-    lines.push(`    let who = match api.authenticate(&req, &[${o.security.map((s) => schemeVariant[s]).join(', ')}]).await { Ok(w) => w, Err(e) => return e.into_response() };`);
   }
   const callArgs = [];
   if (o.security.length) callArgs.push('who');

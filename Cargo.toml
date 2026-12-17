@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "testplugins/clap-test"]
+members = [".", "testplugins/clap-test", "tools/fake-google"]
 
 [package]
 name = "daw"
@@ -29,6 +29,9 @@ ureq = "2"
 rayon = "1"
 clap-sys = "0.6.0"
 libloading = "0.9.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha2 = "0.11.3"
+tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 opt-level = 3
@@ -38,3 +41,7 @@ codegen-units = 4
 
 [profile.dev]
 opt-level = 2
+
+[dev-dependencies]
+fake-google = { path = "tools/fake-google" }
+tokio-tungstenite = "0.30.0"
