@@ -589,7 +589,7 @@ fn websocket_per_project() {
         req.headers_mut().insert("Cookie", cookie.parse().unwrap());
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         let hello: Value = match ws.next().await.unwrap().unwrap() {
-            Message::Text(t) => serde_json::from_str(&t.to_string()).unwrap(),
+            Message::Text(t) => serde_json::from_str(t.as_str()).unwrap(),
             m => panic!("{m:?}"),
         };
         assert_eq!(hello["type"], "hello");
@@ -601,7 +601,7 @@ fn websocket_per_project() {
         for _ in 0..200 {
             match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
                 Ok(Some(Ok(Message::Text(t)))) => {
-                    let v: Value = serde_json::from_str(&t.to_string()).unwrap();
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
                     if v["type"] == "transport" && v["playing"] == true {
                         saw = true;
                         break;

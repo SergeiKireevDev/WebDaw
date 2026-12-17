@@ -122,12 +122,13 @@ impl Store {
         let cmd = &self.prepare_patch(cmd, project);
         if let Some(z) = cmd.get("zones").and_then(|z| z.as_object()) {
             if let Some(folder) = z.get("folder").and_then(|f| f.as_str()) {
-                // on failure the command is left as is and reports the folder problem itself
-                if let Ok(paths) = crate::commands::folder_zones(&self.dir, folder, z.get("match").and_then(|m| m.as_str())) {
-                    let mut cmd = cmd.clone();
-                    cmd["zones"] = json!(paths);
-                    return cmd;
+                // on failure the command reports why (a missing folder, no WAV files in it)
+                let mut cmd = cmd.clone();
+                match crate::commands::folder_zones(&self.dir, folder, z.get("match").and_then(|m| m.as_str())) {
+                    Ok(paths) => cmd["zones"] = json!(paths),
+                    Err(e) => cmd["zones"]["__error"] = json!(e),
                 }
+                return cmd;
             }
         }
         if cmd.get("cmd").and_then(|c| c.as_str()) != Some("add_audio_clip") || cmd.get("length").is_some() {

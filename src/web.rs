@@ -430,7 +430,7 @@ impl Api for Server {
 
     async fn google_callback(&self, params: GoogleCallbackParams, request: Request) -> Response {
         let clear = auth::set_cookie(OAUTH_COOKIE, "", 0, "/auth", self.secure());
-        let fail = |why: &str| redirect(&format!("/?auth_error={}", auth::encode(why)), &[clear.clone()]);
+        let fail = |why: &str| redirect(&format!("/?auth_error={}", auth::encode(why)), std::slice::from_ref(&clear));
         let Some(provider) = self.cfg.oauth.clone() else { return fail("signing in is not configured on this server") };
         if let Some(e) = params.error.filter(|e| !e.is_empty()) {
             return fail(&if e == "access_denied" { "Signing in with Google was cancelled".to_string() } else { format!("Google refused the sign-in: {e}") });
@@ -1234,6 +1234,11 @@ pub fn import_project(data: &Path, src: &Path, owner: &str, name: Option<&str>) 
     let dest = data.join("projects").join(&id);
     copy_dir(src, &dest)?;
     let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(song.name.clone());
+    // the song carries the project's name too (as renaming a project does)
+    if name != song.name {
+        let mut store = crate::store::Store::open(&dest)?;
+        store.apply(&[serde_json::json!({"cmd": "set_project", "name": name})], "import", "Name the project", false, None).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    }
     // a fresh agent token: the old folder's token was the old server's
     crate::hub::write_private(&dest.join(".token"), &db::new_secret())?;
     db.create_project(&id, &name, &user.id)?;

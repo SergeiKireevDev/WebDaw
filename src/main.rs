@@ -148,9 +148,20 @@ fn serve(args: &Args, data: &Path) -> anyhow::Result<()> {
             Some(url) => println!("  Sign-in: {url} (redirect URI {public_url}/auth/google/callback)"),
             None => println!("  Sign-in is off: set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (or --oauth-client-id/--oauth-client-secret)"),
         }
-        axum::serve(listener, web::router(server)).await?;
+        // Ctrl-C or SIGTERM (systemd, docker stop) finish the requests in flight and exit cleanly
+        axum::serve(listener, web::router(server)).with_graceful_shutdown(shutdown_signal()).await?;
+        println!("stopped");
         Ok(())
     })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+    #[cfg(unix)]
+    let term = async { tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()?.recv().await };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<Option<()>>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
 fn import(args: &Args, data: &Path) -> anyhow::Result<()> {
