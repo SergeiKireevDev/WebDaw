@@ -1,3 +1,4 @@
+import { modals } from '@mantine/modals';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { spotlight } from '@mantine/spotlight';
@@ -30,17 +31,25 @@ describe('header', () => {
     (await btn('Stop')).click(); await until(() => lastTransport()?.action === 'stop');
     set({ playing: true, view: { ppb: 22, scrollX: 300, free: true } });
     (await btn('Pause')).click(); await until(() => lastTransport()?.action === 'stop');
-    (await btn('Back to the start')).click(); await until(() => lastTransport()?.action === 'seek');
-    expect(get().view.scrollX).toBe(0);
+    // no back-to-start button: Home does it
+    expect(document.querySelector('[aria-label="Back to the start"]')).toBeNull();
     (await btn('Loop')).click(); await until(() => get().loop);
     (await btn('Record')).click(); await until(() => notes().some((t) => t.includes('Select an audio track')));
-    (await btn('Undo')).click(); await until(() => server.calls.some((c) => c.song === '/undo'));
-    set({ canRedo: true }); (await btn('Redo')).click(); await until(() => server.calls.some((c) => c.song === '/redo'));
+    // editing and tools live in the "More" menu
+    const more = async (item: string) => { (await btn('More')).click(); (await btn(new RegExp('^' + item))).click(); };
+    await more('Undo'); await until(() => server.calls.some((c) => c.song === '/undo'));
+    set({ canRedo: true }); await more('Redo'); await until(() => server.calls.some((c) => c.song === '/redo'));
+    await more('Export to WAV'); await until(() => server.calls.some((c) => c.song === '/render'));
+    await more('Gestures & shortcuts'); await until(() => document.body.textContent!.includes('Press & hold'));
+    modals.closeAll(); await until(() => !document.querySelector('.mantine-Modal-content'));
+    // live audio is a switch in the headphones popover
     await until(() => get().audioOn); // Play turned live audio on
-    (await btn('Live audio')).click(); await until(() => !get().audioOn);
-    (await btn('Live audio')).click(); await until(() => get().audioOn);
-    (await btn(/Export/)).click(); await until(() => server.calls.some((c) => c.song === '/render'));
-    (await btn('Help')).click(); await until(() => document.body.textContent!.includes('Gestures & shortcuts'));
+    (await btn('Listening')).click();
+    const sw = await until(() => document.querySelector<HTMLInputElement>('input[type="checkbox"][role="switch"], .mantine-Switch-input'));
+    expect(sw.checked).toBe(true);
+    sw.click(); await until(() => !get().audioOn);
+    sw.click(); await until(() => get().audioOn);
+    expect(document.querySelector('.monitor')).not.toBeNull();
   });
 
   test('the display follows the playhead and edits tempo and length', async () => {
@@ -81,7 +90,7 @@ describe('header', () => {
 
   test('the actions button opens the palette', async () => {
     await renderUI(<><Header mobile={false} /><Palette /></>);
-    (await btn('Search actions')).click();
+    (await btn('More')).click(); (await btn(/^All actions/)).click();
     await until(() => document.querySelector('.mantine-Spotlight-content'));
   });
 

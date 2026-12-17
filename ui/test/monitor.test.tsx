@@ -91,8 +91,10 @@ describe('the control', () => {
     await until(() => !document.querySelector('.monitor[data-off]'));
   });
 
-  test('it is in the header, and in the phone menu', async () => {
+  test("it is in the header's listening popover, and in the phone menu", async () => {
     await renderUI(<Header mobile={false} />);
-    expect(document.querySelector('.hdr .monitor')).not.toBeNull();
+    expect(document.querySelector('.monitor')).toBeNull();
+    (document.querySelector('[aria-label="Listening"]') as HTMLElement).click();
+    await until(() => document.querySelector('.monitor'));
   });
 });

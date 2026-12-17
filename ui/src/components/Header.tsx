@@ -1,17 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActionIcon, Avatar, Badge, Box, Button, Divider, Drawer, Group, Indicator, Kbd, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
+import { ActionIcon, Avatar, Badge, Box, Button, Divider, Drawer, Group, Indicator, Menu, Popover, Stack, Switch, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { useLocation } from 'wouter';
 import { spotlight } from '@mantine/spotlight';
 import {
-  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconChevronLeft, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
-  IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlayerSkipBackFilled, IconPlayerStopFilled, IconRepeat, IconSearch,
+  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconChevronLeft, IconDots, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
+  IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlayerStopFilled, IconRepeat, IconSearch,
 } from '@tabler/icons-react';
 import { get, onFrame, set, useDaw } from '../state/store';
-import { audioOff, audioOn, cmd, doRender, nowTick, redo, seek, setCommentsOpen, stop, toggleLoop, togglePlay, toggleRecord, undo } from '../state/actions';
+import { audioOff, audioOn, cmd, doRender, nowTick, redo, setCommentsOpen, stop, toggleLoop, togglePlay, toggleRecord, undo } from '../state/actions';
 import { PPQ, meter } from '../lib/util';
 import { openHelp } from './Help';
 import { MonitorVolume } from './MonitorVolume';
-import { Logo } from './Logo';
 import { UserMenu, initials } from './account/UserMenu';
 import { renameProject } from '../state/session';
 import { errMsg, toast } from '../lib/ui';
@@ -76,8 +75,7 @@ function Display({ compact }: { compact?: boolean }) {
       <Position compact={compact} />
       {!compact && <>
         <div className="lcd-sep" />
-        <LcdNumber label="BPM" value={tempo} min={20} max={400} title="Tempo · click to type, drag up or down" onCommit={(v) => cmd({ cmd: 'set_project', tempo: v })} />
-        <div className="lcd-cell"><div className="lcd-mid num">{sig[0]}/{sig[1]}</div><div className="lcd-small">Meter</div></div>
+        <LcdNumber label="BPM" value={tempo} min={20} max={400} title={`Tempo (${sig[0]}/${sig[1]}) · click to type, drag up or down`} onCommit={(v) => cmd({ cmd: 'set_project', tempo: v })} />
         <LcdNumber label="Bars" value={bars} min={1} max={999} title="Song length · click to type, drag up or down" onCommit={(v) => cmd({ cmd: 'set_project', length: `${Math.max(1, Math.round(v))}b` })} />
       </>}
     </div>
@@ -89,7 +87,6 @@ function Transport({ big }: { big?: boolean }) {
   const sz = big ? 40 : 30, ic = big ? 18 : 15;
   return (
     <div className="transport">
-      {!big && <Tooltip label="Back to the start (Home)"><ActionIcon size={sz} onClick={() => { seek(0); set((s) => ({ view: { ...s.view, scrollX: 0, free: false } })); }} aria-label="Back to the start"><IconPlayerSkipBackFilled size={ic - 2} /></ActionIcon></Tooltip>}
       <Tooltip label="Stop"><ActionIcon size={sz} onClick={() => stop()} aria-label="Stop"><IconPlayerStopFilled size={ic - 1} /></ActionIcon></Tooltip>
       <Tooltip label={playing ? 'Pause (Space)' : 'Play (Space)'}>
         <ActionIcon size={sz} radius="xl" variant="filled" className={'play' + (playing ? ' on' : '')} onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>
@@ -102,7 +99,7 @@ function Transport({ big }: { big?: boolean }) {
   );
 }
 
-/** Back to the projects, the project's name (the owner renames it in place), connection and revision. */
+/** Back to the projects, and the project's name (the owner renames it in place). */
 function Brand({ back = true }: { back?: boolean }) {
   const rev = useDaw((s) => s.project!.revision), ok = useDaw((s) => s.connected);
   const info = useDaw((s) => s.info);
@@ -117,22 +114,66 @@ function Brand({ back = true }: { back?: boolean }) {
     if (!n || n === name || !info) { setDraft(name); return; }
     try { await renameProject(info.id, n); } catch (e) { toast(errMsg(e), 'err'); setDraft(name); }
   };
+  const status = `${ok ? 'Saved' : 'Reconnecting…'} · revision ${rev}${owner ? ' · click to rename' : ''}`;
   return (
-    <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
-      {back && <Tooltip label="Back to your projects"><ActionIcon size={30} onClick={() => go('/')} aria-label="Back to projects"><IconChevronLeft size={18} /></ActionIcon></Tooltip>}
-      <Logo />
-      <Box style={{ minWidth: 0 }}>
-        <Group gap={6} wrap="nowrap">
-          {editing
-            ? <TextInput size="xs" value={draft} autoFocus onChange={(e) => setDraft(e.currentTarget.value)} onBlur={save} aria-label="Project name" w={180}
-                onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { setDraft(name); setEditing(false); } e.stopPropagation(); }} />
-            : <Text size="sm" fw={600} truncate title={owner ? `${name} — click to rename` : name} style={owner ? { cursor: 'text' } : undefined}
-                onClick={() => { if (owner) { setDraft(name); setEditing(true); } }}>{name}</Text>}
-          <Tooltip label={ok ? 'Connected to the server' : 'Disconnected; reconnecting…'}><span className={'conn' + (ok ? ' ok' : '')} /></Tooltip>
-        </Group>
-        <Text size="10px" c="dimmed" className="num" lh={1.2}>revision {rev}</Text>
-      </Box>
+    <Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
+      {back && <Tooltip label="Back to your projects"><ActionIcon size={32} onClick={() => go('/')} aria-label="Back to projects"><IconChevronLeft size={19} /></ActionIcon></Tooltip>}
+      {editing
+        ? <TextInput size="xs" value={draft} autoFocus onChange={(e) => setDraft(e.currentTarget.value)} onBlur={save} aria-label="Project name" w={200}
+            onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { setDraft(name); setEditing(false); } e.stopPropagation(); }} />
+        : <Tooltip label={status}>
+            <Text className="hdr-name" fw={600} truncate style={owner ? { cursor: 'text' } : undefined}
+              onClick={() => { if (owner) { setDraft(name); setEditing(true); } }}>{name}</Text>
+          </Tooltip>}
+      {!ok && <Tooltip label="Disconnected; reconnecting…"><span className="conn" /></Tooltip>}
     </Group>
+  );
+}
+
+/** Live audio in this browser: on or off, and how loud. One button; the details in a popover. */
+function Listen() {
+  const audio = useDaw((s) => s.audioOn), muted = useDaw((s) => s.monitorMuted);
+  return (
+    <Popover position="bottom-end" width={260} shadow="lg" withinPortal>
+      <Popover.Target>
+        <Tooltip label={audio ? 'Listening in this browser' : 'Listen in this browser'}>
+          <ActionIcon size={34} radius="xl" className={'tgl' + (audio && !muted ? ' on' : '')} aria-label="Listening">
+            {audio ? <IconHeadphones size={18} /> : <IconHeadphonesOff size={18} />}
+          </ActionIcon>
+        </Tooltip>
+      </Popover.Target>
+      <Popover.Dropdown>
+        <Stack gap="sm">
+          <Switch label="Live audio" description="Hear the song in this browser" checked={audio} onChange={() => (audio ? audioOff() : audioOn())} />
+          <Stack gap={6}><Text className="label">Listening volume</Text><MonitorVolume wide /></Stack>
+          <Text size="xs" c="dimmed">Only for you, here: the song itself does not change.</Text>
+        </Stack>
+      </Popover.Dropdown>
+    </Popover>
+  );
+}
+
+/** Editing and tools, out of the way: undo and redo, every action, the library, export, help. */
+function More() {
+  const canUndo = useDaw((s) => s.canUndo), canRedo = useDaw((s) => s.canRedo);
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+  const hint = (k: string) => <Text size="xs" c="dimmed" className="num">{k}</Text>;
+  return (
+    <Menu position="bottom-end" width={240} withinPortal>
+      <Menu.Target>
+        <Tooltip label="More"><ActionIcon size={34} radius="xl" aria-label="More"><IconDots size={18} /></ActionIcon></Tooltip>
+      </Menu.Target>
+      <Menu.Dropdown>
+        <Menu.Item leftSection={<IconArrowBackUp size={15} />} rightSection={hint(`${mod} Z`)} disabled={!canUndo} onClick={() => undo(false)}>Undo</Menu.Item>
+        <Menu.Item leftSection={<IconArrowForwardUp size={15} />} rightSection={hint(`${mod} ⇧ Z`)} disabled={!canRedo} onClick={redo}>Redo</Menu.Item>
+        <Menu.Divider />
+        <Menu.Item leftSection={<IconSearch size={15} />} rightSection={hint(`${mod} K`)} onClick={() => spotlight.open()}>All actions</Menu.Item>
+        <Menu.Item leftSection={<IconBooks size={15} />} onClick={() => set({ libraryOpen: true })}>Sample library</Menu.Item>
+        <Menu.Item leftSection={<IconDownload size={15} />} onClick={doRender}>Export to WAV</Menu.Item>
+        <Menu.Divider />
+        <Menu.Item leftSection={<IconHelp size={15} />} rightSection={hint('?')} onClick={openHelp}>Gestures &amp; shortcuts</Menu.Item>
+      </Menu.Dropdown>
+    </Menu>
   );
 }
 
@@ -145,11 +186,11 @@ function Share() {
     <Group gap={6} wrap="nowrap" className="share">
       {members.length > 1 && (
         <Avatar.Group spacing={8}>
-          {members.slice(0, 3).map((m) => <Tooltip key={m.id} label={`${m.name || m.email} · ${m.role}`}><Avatar size={26} radius="xl" src={m.picture || undefined} color="accent">{initials(m.name, m.email)}</Avatar></Tooltip>)}
-          {members.length > 3 && <Avatar size={26} radius="xl">+{members.length - 3}</Avatar>}
+          {members.slice(0, 3).map((m) => <Tooltip key={m.id} label={`${m.name || m.email} · ${m.role}`}><Avatar size={28} radius="xl" src={m.picture || undefined} color="accent">{initials(m.name, m.email)}</Avatar></Tooltip>)}
+          {members.length > 3 && <Avatar size={28} radius="xl">+{members.length - 3}</Avatar>}
         </Avatar.Group>
       )}
-      <Button size="xs" variant="default" leftSection={<IconUsers size={14} />} onClick={() => set({ sharing: pid })}>Share</Button>
+      <Button size="compact-sm" radius="xl" variant="light" color="accent" onClick={() => set({ sharing: pid })}>Share</Button>
     </Group>
   );
 }
@@ -160,16 +201,8 @@ export function Header({ mobile }: { mobile: boolean }) {
   const [, go] = useLocation();
   const openComments = useDaw((s) => s.comments.filter((c) => c.reaction?.reaction !== 'cleared').length);
   const [menu, setMenu] = useState(false);
-  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 
   const undoBtn = <Tooltip label="Undo (Ctrl+Z)"><ActionIcon size={mobile ? 40 : 30} disabled={!canUndo} onClick={() => undo(false)} aria-label="Undo"><IconArrowBackUp size={mobile ? 20 : 17} /></ActionIcon></Tooltip>;
-  const audioBtn = (
-    <Tooltip label={audio ? 'Live audio is on · click to mute this browser' : 'Hear the song in this browser'}>
-      <ActionIcon size={30} className={'tgl' + (audio ? ' on' : '')} onClick={() => (audio ? audioOff() : audioOn())} aria-label="Live audio" aria-pressed={audio}>
-        {audio ? <IconHeadphones size={17} /> : <IconHeadphonesOff size={17} />}
-      </ActionIcon>
-    </Tooltip>
-  );
 
   if (mobile) {
     return (
@@ -212,18 +245,10 @@ export function Header({ mobile }: { mobile: boolean }) {
       <div className="hdr-side"><Brand /></div>
       <div className="hdr-center"><Transport /><Display /></div>
       <div className="hdr-side hdr-right">
-        {undoBtn}
-        <Tooltip label="Redo (Ctrl+Shift+Z)"><ActionIcon size={30} disabled={!canRedo} onClick={redo} aria-label="Redo"><IconArrowForwardUp size={17} /></ActionIcon></Tooltip>
-        <UnstyledButton className="search" onClick={() => spotlight.open()} aria-label="Search actions">
-          <IconSearch size={14} /><span>Actions</span><Kbd>{mac ? '⌘' : 'Ctrl'} K</Kbd>
-        </UnstyledButton>
-        <Tooltip label="Gestures & shortcuts (?)"><ActionIcon size={30} onClick={openHelp} aria-label="Help"><IconHelp size={17} /></ActionIcon></Tooltip>
-        {audioBtn}
-        <MonitorVolume />
-        <Button size="xs" variant="light" color="accent" leftSection={<IconDownload size={14} />} onClick={doRender} title="Render the song to a WAV file" aria-label="Export" styles={{ section: { margin: 0 } }}><span className="export-label" style={{ marginLeft: 6 }}>Export</span></Button>
-        <Tooltip label="Sample library"><ActionIcon size={30} onClick={() => set({ libraryOpen: true })} aria-label="Sample library"><IconBooks size={17} /></ActionIcon></Tooltip>
+        <Listen />
         <Share />
-        <UserMenu />
+        <More />
+        <UserMenu size={32} />
       </div>
     </header>
   );

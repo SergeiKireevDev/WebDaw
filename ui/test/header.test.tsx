@@ -60,7 +60,7 @@ describe('editor header', () => {
     await until(() => document.querySelectorAll('.share .mantine-Avatar-root').length === 4);
     expect(text()).toContain('+1');
     (await btn('Share')).click(); expect(get().sharing).toBe(PID);
-    (await btn('Sample library')).click(); expect(get().libraryOpen).toBe(true);
+    (await btn('More')).click(); (await btn('Sample library')).click(); expect(get().libraryOpen).toBe(true);
   });
   test('the phone menu: projects, contributors, library, account', async () => {
     await renderUI(<Router><Header mobile /></Router>);
