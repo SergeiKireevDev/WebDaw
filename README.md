@@ -269,7 +269,7 @@ shown in the dialog, which keeps the text.
 
 ```sh
 cargo test --release --workspace         # engine, CLAP hosting, the HTTP API (signing in through tools/fake-google)
-node scripts/uitest.mjs "http://127.0.0.1:7899/?token=<token>" target/ui   # 97 browser checks
+cd ui && npm test                        # the web interface, in headless Chromium (see ui/README.md)
 ```
 
 `tests/api.rs` runs the server end to end: Google sign-in through `tools/fake-google` (redirect,
