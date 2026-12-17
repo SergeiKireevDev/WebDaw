@@ -225,7 +225,7 @@ export function AutoEditor() {
   });
 
   return (
-    <Box className="auto">
+    <Box className="automation">
       <Group className="auto-bar" gap="xs" wrap="nowrap">
         <ActionIcon size="md" onClick={() => set({ autoView: 'all' })} title="Back to every lane of the song (Esc)" aria-label="All lanes"><IconArrowLeft size={16} /></ActionIcon>
         {!mobile && <Text size="sm" fw={700} truncate maw={160}>{t?.name}</Text>}

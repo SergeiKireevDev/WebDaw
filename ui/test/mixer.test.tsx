@@ -3,6 +3,7 @@ import { pushMeters, stepMeters } from '../src/lib/meters';
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { Mixer } from '../src/components/mixer/Mixer';
+import { Automation } from '../src/components/auto/Automation';
 import { Meter } from '../src/components/Meter';
 import { get, live, runFrame, set } from '../src/state/store';
 import { isLog } from '../src/lib/params';
@@ -199,7 +200,16 @@ describe('pan', () => {
 
   test('a track with a pan lane says so', async () => {
     await mount(() => { server.project.tracks.find((t) => t.id === 'vox')!.automation.push({ target: 'pan', points: [{ time: 0, value: 0.5 }] }); });
-    expect(strip('vox').querySelector('.snd.pan')!.classList.contains('auto')).toBe(true);
+    expect(strip('vox').querySelector('.snd.pan')!.classList.contains('automated')).toBe(true);
+  });
+
+  test('an automated pan stays a slim slider next to the automation view (no style leaks between them)', async () => {
+    await mount(() => { server.project.tracks.find((t) => t.id === 'vox')!.automation.push({ target: 'pan', points: [{ time: 0, value: 0.5 }] }); });
+    // the automation view's stylesheet is loaded alongside the mixer, as in the app
+    await renderUI(<Automation />);
+    const pan = strip('vox').querySelector<HTMLElement>('.snd.pan')!, plain = strip('bass').querySelector<HTMLElement>('.snd.pan')!;
+    expect(pan.getBoundingClientRect().height).toBe(plain.getBoundingClientRect().height);
+    expect(getComputedStyle(pan).flexDirection).not.toBe('column');
   });
 });
 

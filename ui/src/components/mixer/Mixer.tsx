@@ -115,7 +115,7 @@ function PanSlot({ t }: { t: Track }) {
       { label: 'Centre', disabled: !t.pan, run: () => cmd({ cmd: 'set_track', track: t.id, pan: 0 }) }],
   }));
   return (
-    <div ref={ref} {...ctl} className={'snd pan on' + (auto ? ' auto' : '')} data-c="pan" aria-label="Pan" aria-valuetext={panText(v)}
+    <div ref={ref} {...ctl} className={'snd pan on' + (auto ? ' automated' : '')} data-c="pan" aria-label="Pan" aria-valuetext={panText(v)}
       title={'Pan · drag sideways · double-click to centre · Shift for fine steps' + (auto ? '\nThis track has a pan automation lane, which takes over during playback.' : '')}>
       <i style={{ left: (50 + Math.min(0, v) * 50).toFixed(1) + '%', width: (Math.abs(v) * 50).toFixed(1) + '%' }} /><b>Pan</b><span>{panText(v)}</span>
     </div>

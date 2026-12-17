@@ -3,7 +3,7 @@ import { ActionIcon, Avatar, Badge, Box, Button, Divider, Drawer, Group, Indicat
 import { useLocation } from 'wouter';
 import { spotlight } from '@mantine/spotlight';
 import {
-  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconDots, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
+  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconDots, IconUserPlus, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
   IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlayerStopFilled, IconRepeat, IconSearch,
 } from '@tabler/icons-react';
 import { get, onFrame, set, useDaw } from '../state/store';
@@ -179,21 +179,26 @@ function More() {
   );
 }
 
-/** Who works on the project, and the button to manage them. */
+/** Who works on the project, and the way to manage them: one chip with the contributors'
+ *  faces (when there are others) and "Share". */
 function Share() {
   const all = useDaw((s) => s.members);
   const members = useMemo(() => all.filter((m) => !m.pending), [all]);
   const pid = useDaw((s) => s.pid);
+  const label = members.length > 1 ? `Share · ${members.length} contributors` : 'Share this project';
   return (
-    <Group gap={6} wrap="nowrap" className="share">
-      {members.length > 1 && (
-        <Avatar.Group spacing={8}>
-          {members.slice(0, 3).map((m) => <Tooltip key={m.id} label={`${m.name || m.email} · ${m.role}`}><Avatar size={28} radius="xl" src={m.picture || undefined} color="accent">{initials(m.name, m.email)}</Avatar></Tooltip>)}
-          {members.length > 3 && <Avatar size={28} radius="xl">+{members.length - 3}</Avatar>}
-        </Avatar.Group>
-      )}
-      <Button size="compact-sm" radius="xl" variant="light" color="accent" onClick={() => set({ sharing: pid })}>Share</Button>
-    </Group>
+    <Tooltip label={label}>
+      <UnstyledButton className="share" onClick={() => set({ sharing: pid })} aria-label="Share">
+        {members.length > 1 && (
+          <Avatar.Group spacing={7} className="share-faces">
+            {members.slice(0, 3).map((m) => <Avatar key={m.id} size={24} radius="xl" src={m.picture || undefined} color="accent" title={`${m.name || m.email} · ${m.role}`}>{initials(m.name, m.email)}</Avatar>)}
+            {members.length > 3 && <Avatar size={24} radius="xl">+{members.length - 3}</Avatar>}
+          </Avatar.Group>
+        )}
+        <IconUserPlus size={16} className="share-icon" />
+        <span className="share-label">Share</span>
+      </UnstyledButton>
+    </Tooltip>
   );
 }
 

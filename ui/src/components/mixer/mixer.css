@@ -21,7 +21,7 @@
 .snd.self { cursor: help; border-style: dashed; border-color: color-mix(in srgb, var(--bc) 55%, var(--line)); background: none; }
 .snd.pan { --bc: var(--pink); }
 .snd.pan::after { content: ""; position: absolute; left: 50%; top: 3px; bottom: 3px; width: 1px; background: var(--line); }
-.snd.pan.auto b::after { content: " ●"; color: var(--pink); }
+.snd.pan.automated b::after { content: " ●"; color: var(--pink); }
 .s-out { flex: none; width: 100%; }
 .s-out select { font-size: 11px; }
 div.s-out.fixed { display: flex; align-items: center; height: 22px; color: var(--dim); padding: 0 5px; font-size: 11px; }

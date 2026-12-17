@@ -219,7 +219,7 @@ export function Lanes() {
   // a lane that does not exist yet: the editor opens on the selected track, where the Lane list picks the control
   const addLane = () => { const t = track(selTrack); if (t) openAutomation(t.id, get().autoTarget); };
   return (
-    <Box className="auto">
+    <Box className="automation">
       <Group className="auto-bar" gap="xs" wrap="nowrap">
         <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>{rowsCount ? `${rowsCount} lane${rowsCount > 1 ? 's' : ''}${mobile ? '' : ` on ${nTracks} track${nTracks > 1 ? 's' : ''}`}` : 'No automation yet'}</Text>
         <Button size="compact-sm" variant="default" disabled={!cur} onClick={addLane} title="Open the editor on the selected track to automate a control that has no lane yet" style={{ minWidth: 0 }}>
