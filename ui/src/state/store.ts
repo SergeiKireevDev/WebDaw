@@ -5,13 +5,27 @@
 //    audio graph) or belong to an in-progress gesture. Not reactive; read on every frame.
 import { create } from 'zustand';
 import type { Comment, CommentContext, CommentTarget, Note, Project, Registry, Tab } from '../lib/types';
+import type { AuthConfig, Member, ProjectInfo, User } from '../api/client';
 
 export interface Selection { track: string | null; clip: string | null }
 export interface View { ppb: number; scrollX: number; free: boolean }
 export interface ClipboardData { clip: Project['tracks'][number]['clips'][number]; track: string }
 
 export interface DawState {
-  token: string;
+  /** How this server lets people sign in (loaded first). */
+  authConfig: AuthConfig | null;
+  /** The signed-in user; null when signed out, undefined while not known yet. */
+  me: User | null | undefined;
+  /** The project open in the editor. */
+  pid: string | null;
+  /** Its name, owner, your role… */
+  info: ProjectInfo | null;
+  /** Its contributors and invitations (loaded with the project, refreshed by the contributors dialog). */
+  members: Member[];
+  /** The contributors dialog is open, for this project. */
+  sharing: string | null;
+  /** The sample library drawer is open in the editor. */
+  libraryOpen: boolean;
   project: Project | null;
   canUndo: boolean; canRedo: boolean;
   registry: Registry | null;
@@ -35,7 +49,6 @@ export interface DawState {
   commentsOpen: boolean;
   /** An open comment dialog: what it is about and the context when it was started. */
   composing: { target: CommentTarget; context: CommentContext } | null;
-  login: string | null; // non-null: the token dialog is shown, with this message
   /** A narrow (phone) screen: one view at a time, touch-sized controls. */
   mobile: boolean;
   /** Width of the track header column; the automation overview's gutter matches it. */
@@ -48,7 +61,8 @@ const storedComments = localStorage.getItem('daw-comments') === 'open';
 const storedVolume = Number(localStorage.getItem('daw-monitor-volume') ?? 80);
 
 export const useDaw = create<DawState>(() => ({
-  token: '', project: null, canUndo: false, canRedo: false, registry: null,
+  authConfig: null, me: undefined, pid: null, info: null, members: [], sharing: null, libraryOpen: false,
+  project: null, canUndo: false, canRedo: false, registry: null,
   sel: { track: null, clip: null },
   playing: false, loop: null,
   tab: 'mixer', mobileView: 'arrange', autoView: 'all', autoTarget: 'volume',
@@ -56,7 +70,7 @@ export const useDaw = create<DawState>(() => ({
   connected: false, audioOn: false, recording: false,
   monitorVolume: Number.isFinite(storedVolume) ? Math.max(0, Math.min(100, storedVolume)) : 80,
   monitorMuted: localStorage.getItem('daw-monitor-muted') === '1',
-  clipboard: null, comments: [], commentsOpen: storedComments, composing: null, login: null,
+  clipboard: null, comments: [], commentsOpen: storedComments, composing: null,
   mobile: false, headerW: 250, redraw: 0,
 }));
 
@@ -104,6 +118,3 @@ const reconnectFns = new Set<() => void>();
 export function onReconnect(fn: () => void) { reconnectFns.add(fn); return () => { reconnectFns.delete(fn); }; }
 export function emitReconnect() { for (const f of reconnectFns) f(); }
 
-// handles for tests and debugging in the console
-(window as any).__dawStore = useDaw;
-(window as any).__dawLive = live;

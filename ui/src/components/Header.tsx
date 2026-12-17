@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import { ActionIcon, Badge, Box, Button, Divider, Drawer, Group, Indicator, Kbd, Stack, Text, Tooltip, UnstyledButton } from '@mantine/core';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActionIcon, Avatar, Badge, Box, Button, Divider, Drawer, Group, Indicator, Kbd, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
+import { useLocation } from 'wouter';
 import { spotlight } from '@mantine/spotlight';
 import {
-  IconArrowBackUp, IconArrowForwardUp, IconDownload, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
+  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconChevronLeft, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
   IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlayerSkipBackFilled, IconPlayerStopFilled, IconRepeat, IconSearch,
 } from '@tabler/icons-react';
 import { get, onFrame, set, useDaw } from '../state/store';
@@ -10,6 +11,10 @@ import { audioOff, audioOn, cmd, doRender, nowTick, redo, seek, setCommentsOpen,
 import { PPQ, meter } from '../lib/util';
 import { openHelp } from './Help';
 import { MonitorVolume } from './MonitorVolume';
+import { Logo } from './Logo';
+import { UserMenu, initials } from './account/UserMenu';
+import { renameProject } from '../state/session';
+import { errMsg, toast } from '../lib/ui';
 import './header.css';
 
 /** bar.beat.sixteenth and minutes:seconds of a tick. */
@@ -97,28 +102,62 @@ function Transport({ big }: { big?: boolean }) {
   );
 }
 
-function Brand({ name }: { name?: string }) {
+/** Back to the projects, the project's name (the owner renames it in place), connection and revision. */
+function Brand({ back = true }: { back?: boolean }) {
   const rev = useDaw((s) => s.project!.revision), ok = useDaw((s) => s.connected);
+  const info = useDaw((s) => s.info);
+  const name = info?.name ?? useDaw.getState().project!.name;
+  const owner = info?.role === 'owner';
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(name);
+  const [, go] = useLocation();
+  const save = async () => {
+    setEditing(false);
+    const n = draft.trim();
+    if (!n || n === name || !info) { setDraft(name); return; }
+    try { await renameProject(info.id, n); } catch (e) { toast(errMsg(e), 'err'); setDraft(name); }
+  };
   return (
-    <Group gap={10} wrap="nowrap" style={{ minWidth: 0 }}>
-      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden style={{ flex: 'none' }}>
-        <rect width="26" height="26" rx="7" fill="#1d2026" stroke="#2a2e36" />
-        <path d="M7 16V11M11 19V7M15 15V10M19 18V8" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" />
-      </svg>
-      {name && <Box style={{ minWidth: 0 }}>
+    <Group gap={8} wrap="nowrap" style={{ minWidth: 0 }}>
+      {back && <Tooltip label="Back to your projects"><ActionIcon size={30} onClick={() => go('/')} aria-label="Back to projects"><IconChevronLeft size={18} /></ActionIcon></Tooltip>}
+      <Logo />
+      <Box style={{ minWidth: 0 }}>
         <Group gap={6} wrap="nowrap">
-          <Text size="sm" fw={600} truncate>{name}</Text>
+          {editing
+            ? <TextInput size="xs" value={draft} autoFocus onChange={(e) => setDraft(e.currentTarget.value)} onBlur={save} aria-label="Project name" w={180}
+                onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { setDraft(name); setEditing(false); } e.stopPropagation(); }} />
+            : <Text size="sm" fw={600} truncate title={owner ? `${name} — click to rename` : name} style={owner ? { cursor: 'text' } : undefined}
+                onClick={() => { if (owner) { setDraft(name); setEditing(true); } }}>{name}</Text>}
           <Tooltip label={ok ? 'Connected to the server' : 'Disconnected; reconnecting…'}><span className={'conn' + (ok ? ' ok' : '')} /></Tooltip>
         </Group>
         <Text size="10px" c="dimmed" className="num" lh={1.2}>revision {rev}</Text>
-      </Box>}
+      </Box>
+    </Group>
+  );
+}
+
+/** Who works on the project, and the button to manage them. */
+function Share() {
+  const all = useDaw((s) => s.members);
+  const members = useMemo(() => all.filter((m) => !m.pending), [all]);
+  const pid = useDaw((s) => s.pid);
+  return (
+    <Group gap={6} wrap="nowrap" className="share">
+      {members.length > 1 && (
+        <Avatar.Group spacing={8}>
+          {members.slice(0, 3).map((m) => <Tooltip key={m.id} label={`${m.name || m.email} · ${m.role}`}><Avatar size={26} radius="xl" src={m.picture || undefined} color="accent">{initials(m.name, m.email)}</Avatar></Tooltip>)}
+          {members.length > 3 && <Avatar size={26} radius="xl">+{members.length - 3}</Avatar>}
+        </Avatar.Group>
+      )}
+      <Button size="xs" variant="default" leftSection={<IconUsers size={14} />} onClick={() => set({ sharing: pid })}>Share</Button>
     </Group>
   );
 }
 
 export function Header({ mobile }: { mobile: boolean }) {
   const canUndo = useDaw((s) => s.canUndo), canRedo = useDaw((s) => s.canRedo), audio = useDaw((s) => s.audioOn);
-  const name = useDaw((s) => s.project!.name);
+  const pid = useDaw((s) => s.pid);
+  const [, go] = useLocation();
   const openComments = useDaw((s) => s.comments.filter((c) => c.reaction?.reaction !== 'cleared').length);
   const [menu, setMenu] = useState(false);
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -142,7 +181,7 @@ export function Header({ mobile }: { mobile: boolean }) {
         <Indicator disabled={!openComments} label={openComments} size={16} color="accent" offset={5}>
           <ActionIcon size={40} onClick={() => setMenu(true)} aria-label="Menu"><IconMenu2 size={21} /></ActionIcon>
         </Indicator>
-        <Drawer opened={menu} onClose={() => setMenu(false)} position="right" size="86%" title={<Brand name={name} />} styles={{ content: { background: 'var(--bg2)' }, header: { background: 'var(--bg2)' } }}>
+        <Drawer opened={menu} onClose={() => setMenu(false)} position="right" size="86%" title={<Brand back={false} />} styles={{ content: { background: 'var(--bg2)' }, header: { background: 'var(--bg2)' } }}>
           <Stack gap="lg">
             <Display />
             <Group gap="xs" grow>
@@ -152,11 +191,16 @@ export function Header({ mobile }: { mobile: boolean }) {
             <Stack gap={4}><Text className="label">Listening volume</Text><MonitorVolume wide /></Stack>
             <Divider />
             <Stack gap={4}>
+              <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconLayoutGrid size={17} />} onClick={() => { setMenu(false); go('/'); }}>Projects</Button>
+              <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconUsers size={17} />} onClick={() => { setMenu(false); set({ sharing: pid }); }}>Contributors</Button>
+              <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconBooks size={17} />} onClick={() => { setMenu(false); set({ libraryOpen: true }); }}>Sample library</Button>
               <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconMessages size={17} />} rightSection={openComments ? <Badge size="sm" circle color="accent">{openComments}</Badge> : null} onClick={() => { setMenu(false); setCommentsOpen(true); }}>Comments</Button>
               <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconSearch size={17} />} onClick={() => { setMenu(false); spotlight.open(); }}>All actions</Button>
               <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconDownload size={17} />} onClick={() => { setMenu(false); doRender(); }}>Export to WAV</Button>
               <Button variant="subtle" color="gray" justify="flex-start" leftSection={<IconHelp size={17} />} onClick={() => { setMenu(false); openHelp(); }}>Gestures &amp; shortcuts</Button>
             </Stack>
+            <Divider />
+            <Group justify="space-between"><Text size="sm" c="dimmed">Account</Text><UserMenu size={34} /></Group>
           </Stack>
         </Drawer>
       </header>
@@ -165,7 +209,7 @@ export function Header({ mobile }: { mobile: boolean }) {
 
   return (
     <header className="hdr">
-      <div className="hdr-side"><Brand name={name} /></div>
+      <div className="hdr-side"><Brand /></div>
       <div className="hdr-center"><Transport /><Display /></div>
       <div className="hdr-side hdr-right">
         {undoBtn}
@@ -176,7 +220,10 @@ export function Header({ mobile }: { mobile: boolean }) {
         <Tooltip label="Gestures & shortcuts (?)"><ActionIcon size={30} onClick={openHelp} aria-label="Help"><IconHelp size={17} /></ActionIcon></Tooltip>
         {audioBtn}
         <MonitorVolume />
-        <Button size="xs" variant="light" color="accent" leftSection={<IconDownload size={14} />} onClick={doRender} title="Render the song to a WAV file">Export</Button>
+        <Button size="xs" variant="light" color="accent" leftSection={<IconDownload size={14} />} onClick={doRender} title="Render the song to a WAV file" aria-label="Export" styles={{ section: { margin: 0 } }}><span className="export-label" style={{ marginLeft: 6 }}>Export</span></Button>
+        <Tooltip label="Sample library"><ActionIcon size={30} onClick={() => set({ libraryOpen: true })} aria-label="Sample library"><IconBooks size={17} /></ActionIcon></Tooltip>
+        <Share />
+        <UserMenu />
       </div>
     </header>
   );

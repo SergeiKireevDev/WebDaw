@@ -4,12 +4,8 @@ export const PPQ = 960;
 export const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 export const DRUM_ROWS: [number, string][] = [[56, 'cowbell'], [51, 'ride'], [49, 'crash'], [48, 'tom hi'], [46, 'open hat'], [45, 'tom mid'], [42, 'hat'], [41, 'tom lo'], [39, 'clap'], [38, 'snare'], [37, 'rim'], [36, 'kick']];
 
-/** The palette the canvases draw with; the Mantine theme is built from the same colours. */
-export const C = {
-  bg: '#0e1013', bg2: '#15171b', bg3: '#1d2026', deep: '#0a0b0d', line: '#2a2e36',
-  grid: '#1a1d22', grid2: '#2a2e36', text: '#e6e8eb', dim: '#8e95a1', faint: '#636a75',
-  pink: '#8c7bff', cyan: '#4cc3ff', ok: '#3ecf8e', warn: '#f5b14c', err: '#ff5c5c',
-};
+/** The palette the canvases draw with (both colour schemes; see palette.ts). */
+export { C } from './palette';
 export const MONO = 'ui-monospace, Menlo, monospace';
 
 export const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));

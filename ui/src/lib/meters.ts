@@ -67,5 +67,3 @@ export function resetMeters() {
   for (const id of Object.keys(levels)) delete levels[id];
 }
 
-// handle for debugging in the console, like __dawStore
-(window as any).__dawMeters = { levels, queue };

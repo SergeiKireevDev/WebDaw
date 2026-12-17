@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Button, Group, Modal, Text, TextInput, Textarea } from '@mantine/core';
 import { createElement as h, Fragment } from 'react';
 import { set, useDaw } from '../state/store';
-import { api, fetchComments, hookHost } from '../state/actions';
+import { fetchComments, getWebhook, hookHost, postComment, putWebhook } from '../state/actions';
 import { errMsg, toast } from '../lib/ui';
 
 /** Writing a comment. It goes to the webhook; the address may carry a secret, so only its host is
@@ -19,7 +19,7 @@ export function CommentModal() {
   useEffect(() => {
     if (!composing) return;
     setText(''); setErr(''); setBusy(false); setEditHook(false);
-    api<{ url: string | null }>('/api/webhook').then((d) => { setHook(d.url); setUrl(d.url || ''); }).catch((e) => setErr(errMsg(e)));
+    getWebhook().then((d) => { setHook(d.url); setUrl(d.url || ''); }).catch((e) => setErr(errMsg(e)));
   }, [composing]);
 
   const close = () => set({ composing: null });
@@ -31,9 +31,9 @@ export function CommentModal() {
       let target = hook;
       if (!hook || editHook) {
         const u = url.trim(); if (!u) throw new Error('Enter the webhook address the comment should be sent to.');
-        if (u !== hook) { target = (await api<{ url: string }>('/api/webhook', { url: u })).url; setHook(target); setEditHook(false); }
+        if (u !== hook) { target = (await putWebhook(u)).url ?? null; setHook(target); setEditHook(false); }
       }
-      await api('/api/comment', { text: t, target: composing.target, context: composing.context, source: location.origin });
+      await postComment({ text: t, target: composing.target, context: composing.context as Record<string, unknown>, source: location.origin });
       close(); toast(h(Fragment, null, 'Comment sent to ', h('b', null, hookHost(target || '')), '.'), '', 3000);
       fetchComments();
     } catch (e) { setErr(errMsg(e)); setBusy(false); } // the text stays, to send again

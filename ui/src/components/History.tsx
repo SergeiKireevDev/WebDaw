@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Badge, Button, Group, ScrollArea, Table, Text } from '@mantine/core';
+import { Button, Group, ScrollArea, Table, Text } from '@mantine/core';
+import { ActorBadge } from './ActorBadge';
 import type { HistoryEntry } from '../lib/types';
 import { useDaw } from '../state/store';
-import { api, redo, undo } from '../state/actions';
+import { getHistory, redo, undo } from '../state/actions';
 import { errMsg } from '../lib/ui';
 
 /** The project's change history, newest first, with who made each change. */
@@ -10,7 +11,7 @@ export function History() {
   const rev = useDaw((s) => s.project?.revision);
   const [d, setD] = useState<{ history: HistoryEntry[]; can_undo: boolean; can_redo: boolean } | null>(null);
   const [err, setErr] = useState('');
-  useEffect(() => { api('/api/history').then(setD).catch((e) => setErr(errMsg(e))); }, [rev]);
+  useEffect(() => { getHistory().then(setD).catch((e: unknown) => setErr(errMsg(e))); }, [rev]);
   if (err) return <Text p="md" c="red">{err}</Text>;
   if (!d) return null;
   const rows = [...d.history].reverse().slice(0, 150);
@@ -27,7 +28,7 @@ export function History() {
             {rows.map((h) => (
               <Table.Tr key={h.revision}>
                 <Table.Td w={60}><Text size="xs" c="dimmed" className="mono">#{h.revision}</Text></Table.Td>
-                <Table.Td w={1}><Badge size="xs" variant="light" color={h.actor === 'human' ? 'cyan' : 'grape'}>{h.actor}</Badge></Table.Td>
+                <Table.Td w={1}><ActorBadge actor={h.actor} /></Table.Td>
                 <Table.Td><Text size="sm">{h.label}</Text></Table.Td>
                 <Table.Td w={90}><Text size="xs" c="dimmed">{new Date(h.time * 1000).toLocaleTimeString()}</Text></Table.Td>
               </Table.Tr>

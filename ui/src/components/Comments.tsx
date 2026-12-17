@@ -2,6 +2,7 @@
 // Each comment links back to what it was about (showComment). On a wide screen it is a column on
 // the right that folds to a strip; on a phone, a drawer.
 import { Anchor, Badge, Box, Button, Drawer, Group, ScrollArea, Stack, Text, Tooltip, UnstyledButton } from '@mantine/core';
+import { ActorBadge } from './ActorBadge';
 import { IconChevronLeft, IconChevronRight, IconCornerDownRight, IconPlus } from '@tabler/icons-react';
 import type { Comment, Reaction } from '../lib/types';
 import { useDaw } from '../state/store';
@@ -22,7 +23,7 @@ function Item({ c, after }: { c: Comment; after?: () => void }) {
     <Box p="xs" style={{ borderBottom: '1px solid var(--line)', opacity: cleared ? 0.55 : 1 }}>
       <Group gap={6} mb={4}>
         <State r={c.reaction} />
-        <Badge size="xs" variant="light" color={c.author === 'human' ? 'cyan' : 'grape'} title={`Written by ${c.author}`}>{c.author}</Badge>
+        <ActorBadge actor={c.author} title={`Written by ${c.author}`} />
         <Text size="xs" c="dimmed" title={c.revision ? `Made on revision ${c.revision} of the song` : undefined}>{when(c.time)}</Text>
       </Group>
       <Text size="sm" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{c.text}</Text>

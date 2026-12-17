@@ -5,6 +5,7 @@ import type { Comment, CommentTarget, HistoryEntry, Note, Project, Tab, Track } 
 import { PPQ, beats, meter, pitchName, posText, songEnd, trackKind } from '../lib/util';
 import { askText, confirm, errMsg, toast } from '../lib/ui';
 import { pushMeters } from '../lib/meters';
+import { binary, client, ok } from '../api/client';
 import { emitProbe, emitReconnect, get, live, nkey, set } from './store';
 
 // ---------------------------------------------------------------- lookups
@@ -17,30 +18,41 @@ export function findClip(id: string | null | undefined) {
 }
 
 // --------------------------------------------------------------------- api
-export class NotAuthorised extends Error {}
-export async function api<T = any>(path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: { Authorization: 'Bearer ' + get().token, 'Content-Type': 'application/json', 'X-Actor': 'human' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (res.status === 401) { set({ login: 'That token was not accepted.' }); throw new NotAuthorised('not authorised'); }
-  const type = res.headers.get('content-type') || '';
-  const data = type.includes('json') ? await res.json() : await res.text();
-  if (!res.ok) throw new Error((data && (data as any).error) || String(data) || res.statusText);
-  return data as T;
+// Every call is typed from the OpenAPI spec (see api/client.ts). The song endpoints are scoped to
+// the project open in the editor: /api/projects/{pid}/...
+export { NotAuthorised } from '../api/client';
+/** Who an actor name (in history, comments, events) is: you, another contributor, or an agent.
+ *  The server labels people's edits with their display name and agents with their own name. */
+export function actorKind(actor: string | undefined | null): 'me' | 'person' | 'agent' {
+  const s = get();
+  if (actor && s.me && actor === s.me.name) return 'me';
+  if (actor && s.members.some((m) => !m.pending && (m.name === actor || m.email === actor))) return 'person';
+  return 'agent';
+}
+/** The project open in the editor (song calls fail without one). */
+export function pid() { const p = get().pid; if (!p) throw new Error('No project is open.'); return p; }
+const inProject = () => ({ params: { path: { pid: pid() } } });
+type TransportBody = { action: 'play' | 'stop' | 'seek' | 'loop' | 'status' | 'panic'; position?: number; from?: number; to?: number };
+export const transportCall = async (body: TransportBody) => ok(client.POST('/api/projects/{pid}/transport', { ...inProject(), body }));
+export const songPeaks = async (path: string) => ok(client.GET('/api/projects/{pid}/peaks', { params: { path: { pid: pid() }, query: { path } } }));
+export const getWebhook = async () => ok(client.GET('/api/projects/{pid}/webhook', inProject()));
+export const putWebhook = async (url: string) => ok(client.POST('/api/projects/{pid}/webhook', { ...inProject(), body: { url } }));
+export const postComment = async (body: { text: string; target?: Record<string, unknown>; context?: Record<string, unknown>; source?: string }) => ok(client.POST('/api/projects/{pid}/comments', { ...inProject(), body }));
+export const getHistory = async () => ok(client.GET('/api/projects/{pid}/history', inProject()));
+/** Where a rendered file of this project can be downloaded or played. */
+export function renderUrl(url: string | undefined, file: string) {
+  return url && url.startsWith('/api/') ? url : `/api/projects/${encodeURIComponent(pid())}/renders/${encodeURIComponent(file)}`;
 }
 
-export async function upload(name: string, body: BodyInit): Promise<{ path: string }> {
-  const res = await fetch('/api/upload?name=' + encodeURIComponent(name), { method: 'POST', headers: { Authorization: 'Bearer ' + get().token }, body });
-  const d = await res.json(); if (!res.ok) throw new Error(d.error);
-  return d;
+/** Put a WAV file in the project folder; returns its path there. */
+export async function upload(name: string, body: Blob | ArrayBuffer): Promise<{ path: string }> {
+  return ok(client.POST('/api/projects/{pid}/upload', { params: { path: { pid: pid() }, query: { name } }, ...binary(body) }));
 }
 
 /** Apply commands as one undo step. Returns the results array, or null on error (shown as a notification). */
 export async function cmd(...commands: Record<string, unknown>[]): Promise<any[] | null> {
   try {
-    const r = await api<{ results: any[] }>('/api/commands', { commands, actor: 'human' });
+    const r = await ok(client.POST('/api/projects/{pid}/commands', { ...inProject(), body: { commands } }));
     await fetchProject();
     return r.results;
   } catch (e) { toast(errMsg(e), 'err', 7000); return null; }
@@ -50,9 +62,12 @@ export async function cmd(...commands: Record<string, unknown>[]): Promise<any[]
 let fetching: Promise<void> | null = null;
 export function fetchProject() {
   if (fetching) return fetching;
+  if (!get().pid) return Promise.resolve(); // closed meanwhile: nothing to refresh
   fetching = (async () => {
     try {
-      const d = await api<{ project: Project; can_undo: boolean; can_redo: boolean; transport?: { playing: boolean; tick: number; loop_range: [number, number] | null } }>('/api/project');
+      const asked = pid();
+      const d = await ok(client.GET('/api/projects/{pid}/state', inProject())) as unknown as { project: Project; can_undo: boolean; can_redo: boolean; transport?: { playing: boolean; tick: number; loop_range: [number, number] | null } };
+      if (get().pid !== asked) return; // the editor moved on to another project meanwhile
       const s = get(); const patch: Partial<ReturnType<typeof get>> = { project: d.project, canUndo: d.can_undo, canRedo: d.can_redo };
       if (d.transport && !live.transport.at) {
         live.transport = { tick: d.transport.tick, at: performance.now() };
@@ -77,8 +92,8 @@ let wsRetry: number | undefined;
 export function connect() {
   clearTimeout(wsRetry);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const base = location.pathname.replace(/[^/]*$/, '');
-  const ws = new WebSocket(`${proto}://${location.host}${base}api/ws?token=${encodeURIComponent(get().token)}`);
+  const project = get().pid; if (!project) return; // the project was closed meanwhile (a pending reconnect)
+  const ws = new WebSocket(`${proto}://${location.host}/api/projects/${encodeURIComponent(project)}/ws`);
   ws.binaryType = 'arraybuffer';
   live.ws = ws;
   ws.onopen = () => {
@@ -87,7 +102,7 @@ export function connect() {
     emitReconnect();
     fetchProject().then(fetchComments);
   };
-  ws.onclose = () => { set({ connected: false }); if (live.ws === ws) wsRetry = window.setTimeout(connect, 1500); };
+  ws.onclose = () => { if (live.ws !== ws) return; set({ connected: false }); wsRetry = window.setTimeout(connect, 1500); };
   ws.onmessage = (e) => {
     if (e.data instanceof ArrayBuffer) { if (live.audio) live.audio.node.port.postMessage(new Float32Array(e.data), [e.data]); return; }
     const ev = JSON.parse(e.data);
@@ -102,7 +117,9 @@ export function connect() {
       emitProbe(ev);
     } else if (ev.type === 'project' || ev.type === 'resync') {
       const hh = ev.history as HistoryEntry | undefined;
-      if (hh && hh.actor !== 'human') toast(h(Fragment, null, h('b', null, hh.actor), ' ', hh.label), 'agent');
+      // someone else's edit (another contributor, or an agent) is announced; your own is not
+      const who = hh ? actorKind(hh.actor) : 'me';
+      if (hh && who !== 'me') toast(h(Fragment, null, h('b', null, hh.actor), ' ', hh.label), who === 'agent' ? 'agent' : '');
       fetchProject();
     } else if (ev.type === 'comment') {
       gotComment(ev.comment);
@@ -113,13 +130,20 @@ export function connect() {
         ? h(Fragment, null, '👀 ', h('b', null, r.by), ` is looking at the comment “${said}”`)
         : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”`), 'agent', 7000);
     } else if (ev.type === 'render') {
-      const url = `${ev.url.replace(/^\//, '')}?token=${encodeURIComponent(get().token)}&t=${Date.now()}`;
+      const url = `${renderUrl(ev.url, ev.file)}?t=${Date.now()}`;
       toast(h('div', null,
         'Rendered ', h('a', { href: url, download: ev.file, style: { color: 'var(--mantine-color-cyan-4)' } }, ev.file),
-        ev.actor !== 'human' ? h(Fragment, null, ' by ', h('b', null, ev.actor)) : null,
+        actorKind(ev.actor) !== 'me' ? h(Fragment, null, ' by ', h('b', null, ev.actor)) : null,
         h('audio', { controls: true, src: url, style: { display: 'block', width: '100%', marginTop: 6 } })), '', 60000);
     }
   };
+}
+/** Close the project's socket for good (leaving the project): no reconnecting. */
+export function disconnect() {
+  clearTimeout(wsRetry);
+  const ws = live.ws; live.ws = null;
+  if (ws) { ws.onclose = null; ws.onmessage = null; try { ws.close(); } catch { /* already closed */ } }
+  set({ connected: false });
 }
 export function wsSend(obj: unknown) {
   const ws = live.ws; if (!ws || ws.readyState !== 1) return false;
@@ -139,7 +163,7 @@ async function startAudio() {
     try {
       const p = get().project; if (!p) return;
       const ctx = new AudioContext({ sampleRate: p.sample_rate, latencyHint: 'interactive' });
-      await ctx.audioWorklet.addModule(new URL('worklet.js', location.href).href);
+      await ctx.audioWorklet.addModule(new URL('/worklet.js', location.origin).href);
       const node = new AudioWorkletNode(ctx, 'stream-player', { numberOfInputs: 0, outputChannelCount: [2] });
       // the listening volume sits between the stream and the speakers
       const gain = ctx.createGain();
@@ -204,37 +228,37 @@ export async function play() {
   // at the end of the song (and not looping) the server would stop again at once: start from the top
   const p = get().project;
   if (p && !get().loop && nowTick() >= songEnd(p)) await seek(0);
-  await api('/api/transport', { action: 'play' }).catch((e) => toast(errMsg(e), 'err'));
+  await transportCall({ action: 'play' }).catch((e) => toast(errMsg(e), 'err'));
 }
-export async function stop() { await api('/api/transport', { action: 'stop' }).catch((e) => toast(errMsg(e), 'err')); }
+export async function stop() { await transportCall({ action: 'stop' }).catch((e) => toast(errMsg(e), 'err')); }
 export const togglePlay = () => (get().playing ? stop() : play());
 export async function seek(tick: number) {
   live.transport = { tick, at: performance.now() };
   if (live.audio) live.audio.node.port.postMessage('flush');
   set((s) => ({ redraw: s.redraw + 1 }));
-  await api('/api/transport', { action: 'seek', position: tick / PPQ }).catch(() => {});
+  await transportCall({ action: 'seek', position: tick / PPQ }).catch(() => {});
 }
 export async function toggleLoop() {
   try {
-    if (get().loop) { await api('/api/transport', { action: 'loop' }); set({ loop: null }); return; }
+    if (get().loop) { await transportCall({ action: 'loop' }); set({ loop: null }); return; }
     const [, c] = findClip(get().sel.clip);
     const p = get().project!;
     const from = c ? c.start : 0, to = c ? c.start + c.length : songEnd(p);
-    await api('/api/transport', { action: 'loop', from: from / PPQ, to: to / PPQ });
+    await transportCall({ action: 'loop', from: from / PPQ, to: to / PPQ });
     set({ loop: [from, to] });
   } catch (e) { toast(errMsg(e), 'err'); }
 }
 /** Loop a span (ticks); the playhead jumps into it if it is outside. Shared by every ruler. */
 export async function setLoop(a: number, b: number) {
   try {
-    await api('/api/transport', { action: 'loop', from: a / PPQ, to: b / PPQ });
+    await transportCall({ action: 'loop', from: a / PPQ, to: b / PPQ });
     set({ loop: [a, b] });
     const now = nowTick(); if (now < a || now >= b) await seek(a);
   } catch (e) { toast(errMsg(e), 'err'); }
 }
 export async function clearLoop() {
   if (!get().loop) return;
-  try { await api('/api/transport', { action: 'loop' }); set({ loop: null }); } catch (e) { toast(errMsg(e), 'err'); }
+  try { await transportCall({ action: 'loop' }); set({ loop: null }); } catch (e) { toast(errMsg(e), 'err'); }
 }
 /** Snap a tick to the arrangement's grid: a beat when beats are wide enough on screen, else a bar. */
 export function snapTick(tick: number, fine = false) {
@@ -295,7 +319,7 @@ export function openAutomation(trackId: string, target: string) {
 
 // ------------------------------------------------------------- history
 export async function undo(all = false): Promise<void> {
-  try { await api('/api/undo', { actor: 'human', all }); await fetchProject(); }
+  try { await ok(client.POST('/api/projects/{pid}/undo', { ...inProject(), body: { all } })); await fetchProject(); }
   catch (e) {
     const msg = errMsg(e);
     if (!all && /Use all=true|is no longer the latest|nothing to undo; the latest/.test(msg)) {
@@ -303,7 +327,7 @@ export async function undo(all = false): Promise<void> {
     } else toast(msg, 'err');
   }
 }
-export async function redo() { try { await api('/api/redo', { actor: 'human' }); await fetchProject(); } catch (e) { toast(errMsg(e), 'err'); } }
+export async function redo() { try { await ok(client.POST('/api/projects/{pid}/redo', { ...inProject(), body: {} })); await fetchProject(); } catch (e) { toast(errMsg(e), 'err'); } }
 
 // ---------------------------------------------------------------- tracks
 export async function addTrack(kind: 'synth' | 'drums' | 'audio' | 'bus', preset?: string) {
@@ -370,7 +394,7 @@ export function peaksFor(path: string) {
   const p = live.peaks[path];
   if (p) return p === 'loading' ? null : p;
   live.peaks[path] = 'loading';
-  api('/api/peaks?path=' + encodeURIComponent(path))
+  songPeaks(path)
     .then((d) => { live.peaks[path] = d; set((s) => ({ redraw: s.redraw + 1 })); })
     .catch(() => { live.peaks[path] = { seconds: 0, peaks: [] }; });
   return null;
@@ -379,7 +403,7 @@ export function peaksFor(path: string) {
 // -------------------------------------------------------- render, import
 export async function doRender() {
   const close = toast('Rendering…', '', 0);
-  try { await api('/api/render', { actor: 'human' }); } catch (e) { toast(errMsg(e), 'err'); }
+  try { await ok(client.POST('/api/projects/{pid}/render', { ...inProject(), body: {} })); } catch (e) { toast(errMsg(e), 'err'); }
   close();
 }
 export function importAudio() {
@@ -511,7 +535,7 @@ export function openComment(target: CommentTarget) {
   set({ composing: { target, context: { playhead: beats(nowTick()), tab: s.tab, selection: { track: s.sel.track, clip: s.sel.clip, loop: loop ? [beats(loop[0]), beats(loop[1])] : null } } } });
 }
 export async function fetchComments() {
-  try { set({ comments: (await api<{ comments: Comment[] }>('/api/comments')).comments }); } catch { /* shown elsewhere */ }
+  try { set({ comments: (await ok(client.GET('/api/projects/{pid}/comments', inProject()))).comments as unknown as Comment[] }); } catch { /* shown elsewhere */ }
 }
 export function gotComment(c: Comment) {
   set((s) => { const list = [...s.comments]; const i = list.findIndex((x) => x.id === c.id); if (i < 0) list.push(c); else list[i] = c; return { comments: list }; });
@@ -524,10 +548,10 @@ export function setCommentsOpen(open: boolean) {
 export const hookHost = (u: string) => { try { return new URL(u).host; } catch { return u; } };
 export async function setWebhook() {
   try {
-    const cur = (await api<{ url: string | null }>('/api/webhook')).url || '';
+    const cur = (await getWebhook()).url || '';
     const u = await askText('Comment webhook', 'Address comments are sent to (leave empty to turn comments off)', cur, 'https://example.com/hook');
     if (u === null || u.trim() === cur) return;
-    const got = (await api<{ url: string | null }>('/api/webhook', { url: u.trim() })).url;
+    const got = (await putWebhook(u.trim())).url;
     toast(got ? h(Fragment, null, 'Comments now go to ', h('b', null, hookHost(got)), '.') : 'Comment webhook removed.');
   } catch (e) { toast(errMsg(e), 'err', 7000); }
 }
@@ -546,7 +570,7 @@ export async function showComment(c: Comment) {
   if ((clip?.id || null) !== get().sel.clip && (clip || tg.clip || cx.selection)) selectClip(clip?.id || null);
   const loop = tg.kind === 'range' ? [tg.from!, tg.to!] : sel.loop;
   try {
-    if (loop && loop[1] > loop[0]) { await api('/api/transport', { action: 'loop', from: loop[0], to: loop[1] }); set({ loop: [loop[0] * PPQ, loop[1] * PPQ] }); }
+    if (loop && loop[1] > loop[0]) { await transportCall({ action: 'loop', from: loop[0], to: loop[1] }); set({ loop: [loop[0] * PPQ, loop[1] * PPQ] }); }
     const at = tg.kind === 'position' ? tg.at : cx.playhead ?? tg.from;
     if (at != null && !get().playing) await seek(at * PPQ);
   } catch (e) { toast(errMsg(e), 'err'); }

@@ -206,7 +206,7 @@ export function DeviceRack() {
         <Text size="xs" c="dimmed">Devices on</Text>
         <NativeSelect size="xs" value={selTrack || ''} onChange={(e) => selectTrack(e.currentTarget.value)} aria-label="Track"
           data={project.tracks.map((x) => ({ value: x.id, label: x.name }))} style={{ minWidth: 140 }}
-          leftSection={t ? <span style={{ width: 8, height: 8, borderRadius: 4, background: t.color || '#6b717c', display: 'block' } as CSSProperties} /> : undefined} />
+          leftSection={t ? <span style={{ width: 8, height: 8, borderRadius: 4, background: t.color || 'var(--faint)', display: 'block' } as CSSProperties} /> : undefined} />
       </div>
       <div className="rack-cards">
         {!t ? <Text c="dimmed" size="sm" p="md">Select a track.</Text> : <>

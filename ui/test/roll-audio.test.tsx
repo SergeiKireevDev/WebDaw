@@ -5,7 +5,7 @@ import { userEvent } from 'vitest/browser';
 import { ClipEditor } from '../src/components/roll/ClipEditor';
 import { live, set } from '../src/state/store';
 import { contextMenu, menuItem, renderUI, tick, until, loadSong, rect, mouse } from './render';
-import { server } from './server';
+import { server, SONG } from './server';
 import { nextCommand } from './roll-helpers';
 
 async function open() {
@@ -115,7 +115,7 @@ describe('audio clip panel', () => {
   });
 
   test('without peaks yet, fit is disabled', async () => {
-    server.failures['/api/peaks'] = [500, 'no file'];
+    server.failures[SONG + '/peaks'] = [500, 'no file'];
     await loadSong();
     set({ sel: { track: 'vox', clip: 'vox/take' } });
     await renderUI(<ClipEditor />);

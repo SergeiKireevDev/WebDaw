@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import * as A from '../src/state/actions';
+import '../src/state/session'; // sends the browser to sign in on 401, as in the app
 import { get, live, nkey, onProbe, onReconnect, set } from '../src/state/store';
 import { levels, stepMeters, toDb } from '../src/lib/meters';
 import { notifications } from '@mantine/notifications';
 import { renderUI, loadSong, until } from './render';
-import { server } from './server';
+import { BOB, ME, PID, server, SONG } from './server';
 import { FakeAudioContext, FakeWorkletNode } from './setup';
 
-const lastTransport = () => [...server.calls].reverse().find((c) => c.path === '/api/transport')?.body;
+const lastTransport = () => [...server.calls].reverse().find((c) => c.song === '/transport')?.body;
 const notes = () => [...document.querySelectorAll('.mantine-Notification-root')].map((n) => n.textContent || '');
 
 beforeEach(async () => { await renderUI(<div />); await loadSong(); });
@@ -39,26 +40,38 @@ describe('project sync', () => {
 });
 
 describe('api', () => {
-  test('a refused token opens the login', async () => {
-    server.failures['/api/history'] = [401, 'no'];
-    await expect(A.api('/api/history')).rejects.toBeInstanceOf(A.NotAuthorised);
-    expect(get().login).toBe('That token was not accepted.');
+  test('an expired session sends the browser to sign in, coming back here', async () => {
+    history.replaceState(null, '', '/p/p1?x=1');
+    server.failures[SONG + '/history'] = [401, 'no'];
+    await expect(A.getHistory()).rejects.toBeInstanceOf(A.NotAuthorised);
+    expect(get().me).toBeNull();
+    expect(location.pathname + location.search).toBe('/login?next=%2Fp%2Fp1%3Fx%3D1');
   });
-  test('errors carry the server message', async () => {
-    server.failures['/api/history'] = [400, 'bad thing'];
-    await expect(A.api('/api/history')).rejects.toThrow('bad thing');
+  test('errors carry the server message; without one, the status', async () => {
+    server.failures[SONG + '/history'] = [400, 'bad thing'];
+    await expect(A.getHistory()).rejects.toThrow('bad thing');
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response('oops', { status: 502, statusText: 'Bad Gateway' });
+    await expect(A.getHistory()).rejects.toThrow('oops');
+    globalThis.fetch = async () => new Response('', { status: 503, statusText: '' });
+    await expect(A.getHistory()).rejects.toThrow('request failed (503)');
+    globalThis.fetch = realFetch;
+  });
+  test('song calls need an open project', () => {
+    set({ pid: null });
+    expect(() => A.pid()).toThrow('No project is open.');
   });
   test('cmd applies commands, refreshes, and reports failures', async () => {
     const r = await A.cmd({ cmd: 'set_track', track: 'bass', mute: true });
     expect(r).toEqual([{ clip: 'bass/new', track: 'bass' }]);
     expect(server.lastCommand()).toEqual({ cmd: 'set_track', track: 'bass', mute: true });
-    server.failures['/api/commands'] = [400, 'unknown field'];
+    server.failures[SONG + '/commands'] = [400, 'unknown field'];
     expect(await A.cmd({ cmd: 'x' })).toBeNull();
     await until(() => notes().some((t) => t.includes('unknown field')));
   });
   test('upload sends the file and returns its path', async () => {
     expect((await A.upload('a.wav', new Blob(['x']))).path).toBe('audio/a.wav');
-    server.failures['/api/upload'] = [400, 'too big'];
+    server.failures[SONG + '/upload'] = [400, 'too big'];
     await expect(A.upload('b.wav', new Blob(['x']))).rejects.toThrow('too big');
   });
 });
@@ -68,7 +81,8 @@ describe('socket', () => {
   test('connects, and reconnect listeners run', async () => {
     const fn = vi.fn(); const off = onReconnect(fn);
     A.connect(); await until(() => fn.mock.calls.length > 0); off();
-    expect(server.ws.url).toContain('token=test-token');
+    expect(new URL(server.ws.url).pathname).toBe(SONG + '/ws');
+    expect(server.ws.url).not.toContain('token');
   });
   test('transport events move the playhead, loop and meters', () => {
     server.emit({ type: 'transport', playing: true, tick: 960, loop: [0, 3840], meters: { bass: [0.5, 0.25] } });
@@ -87,10 +101,18 @@ describe('socket', () => {
     expect(fn).toHaveBeenCalledWith(expect.objectContaining({ devices: [{ id: 'bass/eq', in: -6 }] }));
   });
   test('an agent edit refreshes the project and says who did it', async () => {
-    const n = server.calls.filter((c) => c.path === '/api/project').length;
+    const n = server.calls.filter((c) => c.song === '/state').length;
     server.emit({ type: 'project', history: { actor: 'claude', label: 'Add a bassline' } });
-    await until(() => server.calls.filter((c) => c.path === '/api/project').length > n);
+    await until(() => server.calls.filter((c) => c.song === '/state').length > n);
     await until(() => notes().some((t) => t.includes('claude') && t.includes('Add a bassline')));
+  });
+  test('your own edits are not announced; another contributor’s are, in the people style', async () => {
+    set({ me: ME, members: server.members[PID] });
+    server.emit({ type: 'project', history: { actor: ME.name, label: 'Moved a clip' } });
+    server.emit({ type: 'project', history: { actor: BOB.name, label: 'Added a clip' } });
+    await until(() => notes().some((t) => t.includes('Bob Moog') && t.includes('Added a clip')));
+    expect(notes().some((t) => t.includes('Moved a clip'))).toBe(false);
+    expect(A.actorKind(ME.name)).toBe('me'); expect(A.actorKind(BOB.email)).toBe('person'); expect(A.actorKind('claude')).toBe('agent'); expect(A.actorKind(undefined)).toBe('agent');
   });
   test('comments and reactions arrive', async () => {
     server.emit({ type: 'comment', comment: { id: 'c9', text: 'hi', author: 'human', time: 1 } });
@@ -102,9 +124,11 @@ describe('socket', () => {
     await until(() => notes().some((t) => t.includes('cleared the comment')));
   });
   test('a finished render offers the file', async () => {
-    server.emit({ type: 'render', url: '/renders/song.wav', file: 'song.wav', actor: 'claude' });
+    server.emit({ type: 'render', url: SONG + '/renders/song.wav', file: 'song.wav', actor: 'claude' });
     await until(() => document.querySelector('.mantine-Notification-root audio'));
-    expect(document.querySelector('.mantine-Notification-root a')!.getAttribute('href')).toContain('renders/song.wav?token=test-token');
+    expect(document.querySelector('.mantine-Notification-root a')!.getAttribute('href')).toMatch(new RegExp(`^${SONG}/renders/song.wav\\?t=\\d+$`));
+    // a server that names only the file: the address is built for this project
+    expect(A.renderUrl(undefined, 'a b.wav')).toBe(SONG + '/renders/a%20b.wav');
   });
   test('audio frames go to the player', async () => {
     await A.audioOn();
@@ -189,23 +213,23 @@ describe('audio and transport', () => {
     await A.seek(1920);
     expect(lastTransport()).toEqual({ action: 'seek', position: 2 });
     expect(A.nowTick()).toBe(1920);
-    server.failures['/api/transport'] = [500, 'busy']; await A.play();
-    server.failures['/api/transport'] = [500, 'busy']; await A.stop();
+    server.failures[SONG + '/transport'] = [500, 'busy']; await A.play();
+    server.failures[SONG + '/transport'] = [500, 'busy']; await A.stop();
     await until(() => notes().filter((t) => t.includes('busy')).length === 2);
   });
   test('play at the end of the song starts again from the top (unless looping)', async () => {
     const end = 3840 * 8;
     live.transport = { tick: end + 10, at: performance.now() };
     await A.play();
-    const calls = server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body);
+    const calls = server.calls.filter((c) => c.song === '/transport').map((c) => c.body);
     expect(calls.slice(-2)).toEqual([{ action: 'seek', position: 0 }, { action: 'play' }]);
     // just before the end, and with a loop, it plays from where it is
     live.transport = { tick: end - 960, at: performance.now() }; server.calls = [];
     await A.play();
-    expect(server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
+    expect(server.calls.filter((c) => c.song === '/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
     set({ loop: [0, 3840] }); live.transport = { tick: end + 10, at: performance.now() }; server.calls = [];
     await A.play();
-    expect(server.calls.filter((c) => c.path === '/api/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
+    expect(server.calls.filter((c) => c.song === '/transport').map((c) => c.body)).toEqual([{ action: 'play' }]);
   });
   test('nowTick runs ahead while playing and wraps in the loop', () => {
     set({ playing: true, loop: [0, 960] });
@@ -224,7 +248,7 @@ describe('audio and transport', () => {
     set({ sel: { track: 'bass', clip: null } });
     await A.toggleLoop();
     expect(get().loop).toEqual([0, 3840 * 8]);
-    server.failures['/api/transport'] = [500, 'nope'];
+    server.failures[SONG + '/transport'] = [500, 'nope'];
     await A.toggleLoop();
     await until(() => notes().some((t) => t.includes('nope')));
   });
@@ -235,9 +259,9 @@ describe('audio and transport', () => {
     expect(get().loop).toBeNull();
     await A.clearLoop();
     set({ loop: [0, 960] });
-    server.failures['/api/transport'] = [500, 'loop failed'];
+    server.failures[SONG + '/transport'] = [500, 'loop failed'];
     await A.clearLoop();
-    server.failures['/api/transport'] = [500, 'loop failed'];
+    server.failures[SONG + '/transport'] = [500, 'loop failed'];
     await A.setLoop(0, 960);
     await until(() => notes().filter((t) => t.includes('loop failed')).length === 2);
   });
@@ -290,16 +314,16 @@ describe('selection, tabs, history', () => {
     A.openAutomation('vox', 'pan'); expect(get()).toMatchObject({ tab: 'auto', autoView: 'edit', autoTarget: 'pan', sel: { track: 'vox' } });
   });
   test('undo, redo; undoing someone else’s change asks first', async () => {
-    await A.undo(); expect(server.calls.at(-2)!.path).toBe('/api/undo');
-    await A.redo(); expect(server.calls.some((c) => c.path === '/api/redo')).toBe(true);
-    server.failures['/api/undo'] = [400, 'nothing to undo; the latest change is by claude. Use all=true'];
+    await A.undo(); expect(server.calls.at(-2)!.song).toBe('/undo');
+    await A.redo(); expect(server.calls.some((c) => c.song === '/redo')).toBe(true);
+    server.failures[SONG + '/undo'] = [400, 'nothing to undo; the latest change is by claude. Use all=true'];
     const p = A.undo();
     const ok = await until(() => [...document.querySelectorAll('button')].find((b) => b.textContent === 'Undo it'));
     ok.click(); await p;
-    expect(server.calls.filter((c) => c.path === '/api/undo').at(-1)!.body).toEqual({ actor: 'human', all: true });
-    server.failures['/api/undo'] = [400, 'database on fire'];
+    expect(server.calls.filter((c) => c.song === '/undo').at(-1)!.body).toEqual({ all: true });
+    server.failures[SONG + '/undo'] = [400, 'database on fire'];
     await A.undo(); await until(() => notes().some((t) => t.includes('database on fire')));
-    server.failures['/api/redo'] = [400, 'nothing to redo'];
+    server.failures[SONG + '/redo'] = [400, 'nothing to redo'];
     await A.redo(); await until(() => notes().some((t) => t.includes('nothing to redo')));
   });
 });
@@ -320,9 +344,11 @@ describe('tracks', () => {
     const input = await until(() => document.querySelector<HTMLInputElement>('.mantine-Modal-content input'));
     input.focus(); document.execCommand('selectAll'); document.execCommand('insertText', false, 'Low end');
     input.form!.requestSubmit(); await r;
+    await until(() => server.lastCommand()?.name === 'Low end');
     expect(server.lastCommand()).toEqual({ cmd: 'set_track', track: 'bass', name: 'Low end' });
     const d = A.removeTrack(t);
     (await until(() => [...document.querySelectorAll('button')].find((b) => b.textContent === 'Delete'))).click(); await d;
+    await until(() => server.lastCommand()?.cmd === 'remove_track');
     expect(server.lastCommand()).toEqual({ cmd: 'remove_track', track: 'bass' });
     await A.setTrack(t, { solo: true });
     expect(server.lastCommand()).toEqual({ cmd: 'set_track', track: 'bass', solo: true });
@@ -364,7 +390,7 @@ describe('clips', () => {
     set({ playing: false });
     // a note clip cannot go on an audio track
     await A.pasteClip(0, 'vox'); await until(() => notes().some((t) => t.includes('note clip')));
-    server.failures['/api/commands'] = [400, 'x']; await A.pasteClip(0, 'bass');
+    server.failures[SONG + '/commands'] = [400, 'x']; await A.pasteClip(0, 'bass');
     set({ sel: { track: 'bass', clip: 'bass/a' } }); A.copyClip(true); await until(() => server.lastCommand()?.cmd === 'remove_clip');
     set({ sel: { track: 'vox', clip: 'vox/take' } }); A.copyClip(); expect(A.pasteKind()).toBe('audio');
     set({ sel: { track: null, clip: null } }); A.copyClip();
@@ -385,13 +411,13 @@ describe('peaks, render, import', () => {
     expect(A.peaksFor('a.wav')).toBeNull();
     await until(() => A.peaksFor('a.wav'));
     expect(A.peaksFor('a.wav')!.seconds).toBe(4);
-    server.failures['/api/peaks'] = [404, 'missing'];
+    server.failures[SONG + '/peaks'] = [404, 'missing'];
     A.peaksFor('b.wav'); await until(() => live.peaks['b.wav'] !== 'loading');
     expect(A.peaksFor('b.wav')).toEqual({ seconds: 0, peaks: [] });
   });
   test('render', async () => {
-    await A.doRender(); expect(server.calls.some((c) => c.path === '/api/render')).toBe(true);
-    server.failures['/api/render'] = [500, 'disk full']; await A.doRender();
+    await A.doRender(); expect(server.calls.some((c) => c.song === '/render')).toBe(true);
+    server.failures[SONG + '/render'] = [500, 'disk full']; await A.doRender();
     await until(() => notes().some((t) => t.includes('disk full')));
   });
   test('import needs an audio track, then uploads the file', async () => {
@@ -408,7 +434,7 @@ describe('peaks, render, import', () => {
       await until(() => server.lastCommand()?.cmd === 'add_audio_clip');
       expect(server.lastCommand()).toMatchObject({ track: 'vox', path: 'audio/loop.wav' });
       A.importAudio(); const inp2 = picker!;
-      server.failures['/api/upload'] = [400, 'not a wav'];
+      server.failures[SONG + '/upload'] = [400, 'not a wav'];
       inp2.files = dt.files; inp2.dispatchEvent(new Event('change'));
       await until(() => notes().some((t) => t.includes('not a wav')));
       A.importAudio(); picker!.dispatchEvent(new Event('change'));
@@ -443,7 +469,7 @@ describe('recording', () => {
     server.emit({ type: 'transport', playing: false, tick: 4000 });
     await until(() => server.lastCommand()?.cmd === 'add_audio_clip');
     expect(track.stop).toHaveBeenCalled();
-    const up = server.calls.find((c) => c.path.startsWith('/api/upload'))!;
+    const up = server.calls.find((c) => c.song === '/upload')!;
     expect(up.path).toMatch(/take-\d+\.wav/);
     expect(get()).toMatchObject({ recording: false, tab: 'roll', sel: { clip: 'vox/rec' } });
   });
@@ -454,7 +480,7 @@ describe('recording', () => {
     await A.stopRecord();
     await A.startRecord(); set({ playing: true });
     FakeWorkletNode.all.at(-1)!.port.onmessage!({ data: [new Float32Array(32)] } as MessageEvent);
-    server.failures['/api/upload'] = [500, 'upload broke'];
+    server.failures[SONG + '/upload'] = [500, 'upload broke'];
     await A.stopRecord(); await until(() => notes().some((t) => t.includes('upload broke')));
   });
 });
@@ -493,7 +519,7 @@ describe('comments', () => {
     A.setCommentsOpen(true); expect(localStorage.getItem('daw-comments')).toBe('open');
     await until(() => get().comments.length === 1);
     A.setCommentsOpen(false); expect(localStorage.getItem('daw-comments')).toBe('closed');
-    server.failures['/api/comments'] = [500, 'x']; await A.fetchComments();
+    server.failures[SONG + '/comments'] = [500, 'x']; await A.fetchComments();
     expect(A.hookHost('https://a.example/x')).toBe('a.example'); expect(A.hookHost('not a url')).toBe('not a url');
   });
   test('setting the webhook', async () => {
@@ -511,7 +537,7 @@ describe('comments', () => {
     await until(() => notes().some((t) => t.includes('removed')));
     const r = A.setWebhook(); // cancelled
     (await until(() => [...document.querySelectorAll('.mantine-Modal-content button')].find((b) => b.textContent === 'Cancel') as HTMLElement)).click(); await r; await modalGone();
-    server.failures['/api/webhook'] = [500, 'hook store down']; await A.setWebhook();
+    server.failures[SONG + '/webhook'] = [500, 'hook store down']; await A.setWebhook();
     await until(() => notes().some((t) => t.includes('hook store down')));
   });
   test('showComment restores the place a comment was made', async () => {
@@ -547,7 +573,7 @@ describe('comments', () => {
     document.getElementById('card')!.remove();
     await A.showComment({ id: 'd3', text: 't', author: 'human', time: 1, target: { kind: 'device', label: 'd', track: 'bass', device: 'bass/none' } });
     await until(() => notes().some((t) => t.includes('its device')));
-    server.failures['/api/transport'] = [500, 'no transport'];
+    server.failures[SONG + '/transport'] = [500, 'no transport'];
     await A.showComment({ id: 'e', text: 't', author: 'human', time: 1, target: { kind: 'range', label: 'r', from: 0, to: 4 } });
     await until(() => notes().some((t) => t.includes('no transport')));
     expect(A.arrangeWidth()).toBe(400); A.revealNotes([]);

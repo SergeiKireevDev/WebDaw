@@ -105,7 +105,7 @@ export function ContextMenuHost() {
       <Menu.Target><div style={{ position: 'fixed', left: x, top: y, width: 1, height: 1, pointerEvents: 'none' }} /></Menu.Target>
       <Menu.Dropdown className="ctx-menu" aria-label={m.title}>
         <Menu.Label style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-          <Text span size="xs" fw={700} c="gray.3" truncate>{m.title}</Text>
+          <Text span size="xs" fw={700} c="var(--text)" truncate>{m.title}</Text>
           {m.value && <Text span size="xs" c="dimmed" truncate>{m.value}</Text>}
         </Menu.Label>
         {m.items.map((it, i) => (it

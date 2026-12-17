@@ -9,10 +9,12 @@ import { Notifications } from '@mantine/notifications';
 import { theme } from './theme';
 import { App } from './App';
 import { initMenus } from './lib/menu';
+import { colorSchemeManager, PaletteSync } from './lib/themeMode';
 
 initMenus();
 createRoot(document.getElementById('root')!).render(
-  <MantineProvider theme={theme} defaultColorScheme="dark" forceColorScheme="dark">
+  <MantineProvider theme={theme} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
+    <PaletteSync />
     <ModalsProvider>
       <Notifications position="bottom-right" limit={5} />
       <App />

@@ -6,9 +6,11 @@ import { Notifications } from '@mantine/notifications';
 import { render } from 'vitest-browser-react';
 import { theme } from '../src/theme';
 import { ContextMenuHost, initMenus } from '../src/lib/menu';
-import { api, connect, fetchProject } from '../src/state/actions';
+import { connect, fetchProject } from '../src/state/actions';
 import { set } from '../src/state/store';
+import { client } from '../src/api/client';
 import type { Registry } from '../src/lib/types';
+import { ME, PID, server } from './server';
 
 let menus = false;
 export async function renderUI(ui: ReactNode) {
@@ -24,9 +26,10 @@ export async function renderUI(ui: ReactNode) {
   );
 }
 
-/** Load the fake server's song into the store, as the app does on start. */
+/** Sign in and load the fake server's song into the store, as the editor does when it opens. */
 export async function loadSong(opts: { socket?: boolean } = {}) {
-  set({ token: 'test-token', registry: await api<Registry>('/api/devices') });
+  const registry = (await client.GET('/api/devices')).data as unknown as Registry;
+  set({ me: ME, authConfig: { google: true }, pid: PID, registry, info: server.projects[0], members: server.members[PID] });
   await fetchProject();
   if (opts.socket) { connect(); await tick(); }
 }

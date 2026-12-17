@@ -6,6 +6,7 @@
 import { useEffect, useRef } from 'react';
 import type { Clip, Track } from '../../lib/types';
 import { C, MONO, PPQ, meter, posText, sizeCanvas } from '../../lib/util';
+import { tone, withAlpha } from '../../lib/palette';
 import { rel, useRedraw } from '../../lib/canvas';
 import { longPressed, useCtx, type MenuSpec } from '../../lib/menu';
 import { get, onFrame, set, useDaw } from '../../state/store';
@@ -39,23 +40,23 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
     // lanes
     p.tracks.forEach((t, i) => {
       const y = RULER + i * ROW;
-      if (t.id === s.sel.track) { g.fillStyle = '#14161c'; g.fillRect(0, y, w, ROW); }
-      g.fillStyle = '#16181d'; g.fillRect(0, y + ROW - 1, w, 1);
+      if (t.id === s.sel.track) { g.fillStyle = C.laneSel; g.fillRect(0, y, w, ROW); }
+      g.fillStyle = C.laneLine; g.fillRect(0, y + ROW - 1, w, 1);
     });
     // grid: bars, and beats when there is room
     const firstBar = Math.max(0, Math.floor(xt(0) / m.bar)), lastBar = Math.ceil(xt(w) / m.bar);
     const barPx = m.bar / PPQ * ppb, every = barPx < 14 ? 8 : barPx < 28 ? 4 : barPx < 56 ? 2 : 1;
     for (let b = firstBar; b <= lastBar; b++) {
       if (barPx / p.time_sig[0] > 10) {
-        g.fillStyle = '#14161a';
+        g.fillStyle = C.beat;
         for (let k = 1; k < p.time_sig[0]; k++) g.fillRect(Math.round(tx(b * m.bar + k * m.beat)), RULER, 1, h);
       }
-      g.fillStyle = b % every === 0 ? '#1f2228' : '#181a1f';
+      g.fillStyle = b % every === 0 ? C.barMajor : C.bar;
       g.fillRect(Math.round(tx(b * m.bar)), RULER, 1, h);
     }
     // past the end of the song
     const endX = tx(p.length);
-    if (endX < w) { g.fillStyle = 'rgba(0,0,0,.32)'; g.fillRect(Math.max(0, endX), RULER, w, h); g.fillStyle = '#2a2e36'; g.fillRect(Math.round(endX), RULER, 1, h); }
+    if (endX < w) { g.fillStyle = C.pastEnd; g.fillRect(Math.max(0, endX), RULER, w, h); g.fillStyle = C.line; g.fillRect(Math.round(endX), RULER, 1, h); }
     // loop, and a loop being dragged
     const span = (a: number, b: number, top: string, body: string, edge: string) => {
       const xa = tx(a), xb = tx(b);
@@ -63,18 +64,18 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
       g.fillStyle = top; g.fillRect(xa, 0, xb - xa, RULER);
       g.fillStyle = edge; g.fillRect(xa, 0, xb - xa, 2);
     };
-    if (s.loop) span(s.loop[0], s.loop[1], 'rgba(140,123,255,.20)', 'rgba(140,123,255,.04)', C.pink);
-    if (d?.kind === 'ruler' && d.moved) span(Math.min(d.t0, d.t1), Math.max(d.t0, d.t1), 'rgba(140,123,255,.32)', 'rgba(140,123,255,.07)', '#b7abff');
+    if (s.loop) span(s.loop[0], s.loop[1], C.loopTop, C.loopBody, C.pink);
+    if (d?.kind === 'ruler' && d.moved) span(Math.min(d.t0, d.t1), Math.max(d.t0, d.t1), C.dragTop, C.dragBody, C.accentHi);
     // ruler
     g.fillStyle = C.bg2; g.fillRect(0, 0, w, RULER);
-    if (s.loop) { const xa = tx(s.loop[0]), xb = tx(s.loop[1]); g.fillStyle = 'rgba(140,123,255,.20)'; g.fillRect(xa, 0, xb - xa, RULER); g.fillStyle = C.pink; g.fillRect(xa, 0, xb - xa, 2); }
-    if (d?.kind === 'ruler' && d.moved) { const xa = tx(Math.min(d.t0, d.t1)), xb = tx(Math.max(d.t0, d.t1)); g.fillStyle = 'rgba(140,123,255,.32)'; g.fillRect(xa, 0, xb - xa, RULER); }
+    if (s.loop) { const xa = tx(s.loop[0]), xb = tx(s.loop[1]); g.fillStyle = C.loopTop; g.fillRect(xa, 0, xb - xa, RULER); g.fillStyle = C.pink; g.fillRect(xa, 0, xb - xa, 2); }
+    if (d?.kind === 'ruler' && d.moved) { const xa = tx(Math.min(d.t0, d.t1)), xb = tx(Math.max(d.t0, d.t1)); g.fillStyle = C.dragTop; g.fillRect(xa, 0, xb - xa, RULER); }
     g.fillStyle = C.line; g.fillRect(0, RULER - 1, w, 1);
     g.font = `500 10px ${MONO}`; g.textBaseline = 'middle';
     for (let b = firstBar; b <= lastBar; b++) {
       const x = Math.round(tx(b * m.bar));
       const major = b % every === 0;
-      g.fillStyle = major ? '#3a3f49' : '#262a31'; g.fillRect(x, major ? RULER - 9 : RULER - 5, 1, major ? 9 : 5);
+      g.fillStyle = major ? C.tickMajor : C.tickMinor; g.fillRect(x, major ? RULER - 9 : RULER - 5, 1, major ? 9 : 5);
       if (major) { g.fillStyle = C.dim; g.fillText(String(b + 1), x + 5, RULER / 2 - 1); }
     }
     // clips
@@ -88,13 +89,13 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
         const shift = cd && cd.mode === 'trim' ? start - clip.start : 0;
         const x0 = Math.round(tx(start)) + 0.5, x1 = Math.round(tx(start + length)) - 0.5;
         if (x1 < 0 || x0 > w) continue;
-        const cw = Math.max(2, x1 - x0), cy = RULER + row * ROW + 4, col = t.color || '#8e95a1';
+        const cw = Math.max(2, x1 - x0), cy = RULER + row * ROW + 4, col = t.color || C.clipFallback;
         const selected = clip.id === s.sel.clip;
         g.globalAlpha = t.mute || clip.muted ? 0.38 : 1;
         g.save(); g.beginPath(); g.roundRect(x0, cy, cw, ch, 4); g.clip();
-        g.fillStyle = col + (selected ? '30' : '1c'); g.fillRect(x0, cy, cw, ch);
-        g.fillStyle = col + (selected ? 'e6' : '5c'); g.fillRect(x0, cy, cw, band);
-        g.fillStyle = selected ? 'rgba(10,11,13,.92)' : 'rgba(244,245,247,.92)'; g.font = '600 10.5px Inter, system-ui, sans-serif'; g.textBaseline = 'middle';
+        g.fillStyle = withAlpha(col, selected ? C.clipBodySel : C.clipBody); g.fillRect(x0, cy, cw, ch);
+        g.fillStyle = withAlpha(col, selected ? C.clipBandSel : C.clipBand); g.fillRect(x0, cy, cw, band);
+        g.fillStyle = selected ? C.clipTextSel : C.clipText; g.font = '600 10.5px Inter, system-ui, sans-serif'; g.textBaseline = 'middle';
         if (cw > 18) g.fillText(clip.name + (clip.muted ? ' · muted' : ''), x0 + 6, cy + band / 2 + 0.5);
         if (clip.loop_length && cw > 40) { g.globalAlpha *= 0.7; g.fillText('⟲', x1 - 14, cy + band / 2 + 0.5); g.globalAlpha = t.mute || clip.muted ? 0.38 : 1; }
         const top = cy + band + 4, inner = ch - band - 8;
@@ -102,8 +103,8 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
           let lo = 127, hi = 0; for (const n of clip.notes) { lo = Math.min(lo, n.pitch); hi = Math.max(hi, n.pitch); }
           const full = length + shift, sp = Math.max(6, hi - lo), loopLen = clip.loop_length || full;
           for (let base = 0; base < full; base += loopLen) {
-            if (clip.loop_length && base > 0) { g.fillStyle = col + '55'; g.fillRect(Math.round(tx(start - shift + base)), cy + band, 1, ch - band); }
-            g.fillStyle = col;
+            if (clip.loop_length && base > 0) { g.fillStyle = withAlpha(col, C.loopMark); g.fillRect(Math.round(tx(start - shift + base)), cy + band, 1, ch - band); }
+            g.fillStyle = tone(col);
             for (const n of clip.notes) {
               if (n.start >= loopLen || base + n.start >= full) break;
               if (base + n.start < shift) continue;
@@ -113,7 +114,7 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
           }
         } else if (clip.audio) {
           const a = clip.audio, pk = peaksFor(a.path);
-          g.fillStyle = col;
+          g.fillStyle = tone(col);
           if (pk && pk.seconds > 0) {
             // seconds of source audio per pixel, following transpose (speed) and stretch
             const secPerPx = 60 / p.tempo / ppb * Math.pow(2, (a.transpose || 0) / 12) / (a.stretch || 1);
@@ -130,7 +131,7 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
           } else { g.fillStyle = C.dim; g.font = '10px Inter, system-ui, sans-serif'; g.fillText(a.path, x0 + 6, top + inner / 2); }
         }
         g.restore();
-        g.strokeStyle = selected ? '#f4f5f7' : col + '55'; g.lineWidth = selected ? 1.5 : 1;
+        g.strokeStyle = selected ? C.selStroke : withAlpha(col, C.clipEdge); g.lineWidth = selected ? 1.5 : 1;
         g.beginPath(); g.roundRect(x0, cy, cw, ch, 4); g.stroke(); g.lineWidth = 1;
         g.globalAlpha = 1;
       }
@@ -138,7 +139,7 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
     // playhead
     const x = Math.round(tx(nowTick())) + 0.5;
     if (x > -6 && x < w + 6) {
-      g.fillStyle = '#f4f5f7'; g.fillRect(x - 0.5, RULER, 1, h);
+      g.fillStyle = C.playhead; g.fillRect(x - 0.5, RULER, 1, h);
       g.beginPath(); g.moveTo(x - 5, RULER - 9); g.lineTo(x + 5, RULER - 9); g.lineTo(x + 5, RULER - 4); g.lineTo(x, RULER); g.lineTo(x - 5, RULER - 4); g.closePath(); g.fill();
     }
   };

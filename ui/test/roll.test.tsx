@@ -247,7 +247,7 @@ describe('the ruler above the roll', () => {
   test('a click places the playhead inside the clip', async () => {
     await open();
     await click(rollRuler(), rx(960));
-    await until(() => server.calls.some((c) => c.path === '/api/transport' && c.body.action === 'seek'));
+    await until(() => server.calls.some((c) => c.song === '/transport' && c.body.action === 'seek'));
     const seekCall = server.calls.find((c) => c.body?.action === 'seek')!;
     expect(seekCall.body.position).toBe(5); // the clip starts at beat 4
     // the keys corner of the ruler does nothing

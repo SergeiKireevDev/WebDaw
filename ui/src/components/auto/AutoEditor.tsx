@@ -6,6 +6,7 @@ import { ActionIcon, Box, Button, Group, Select, Text } from '@mantine/core';
 import { IconArrowLeft } from '@tabler/icons-react';
 import type { AutoPoint } from '../../lib/types';
 import { C, MONO, PPQ, clamp, fmt, meter, posText, sizeCanvas } from '../../lib/util';
+import { tone } from '../../lib/palette';
 import { rel, useRedraw } from '../../lib/canvas';
 import { overlayOpen } from '../../lib/ui';
 import { longPressed, useCtx } from '../../lib/menu';
@@ -71,12 +72,12 @@ export function AutoEditor() {
     const barPx = m.bar / PPQ * get().view.ppb, every = barEvery(barPx);
     const firstBar = Math.max(0, Math.floor(xt(0) / m.bar)), lastBar = Math.ceil(xt(w - G) / m.bar);
     g.font = `10px ${MONO}`; g.textBaseline = 'middle';
-    g.fillStyle = '#0c0d10'; g.fillRect(0, 0, G, au.h); g.strokeStyle = '#1f2227'; g.beginPath(); g.moveTo(G - 0.5, 0); g.lineTo(G - 0.5, au.h); g.stroke();
+    g.fillStyle = C.gutter; g.fillRect(0, 0, G, au.h); g.strokeStyle = C.barMajor; g.beginPath(); g.moveTo(G - 0.5, 0); g.lineTo(G - 0.5, au.h); g.stroke();
     g.save(); g.beginPath(); g.rect(G, 0, w - G, au.h); g.clip();
     const end = Math.max(p.length, ...p.tracks.flatMap((t) => t.clips.map((cl) => cl.start + cl.length)));
-    if (c.x(end) < w) { g.fillStyle = 'rgba(0,0,0,.22)'; g.fillRect(Math.max(G, c.x(end)), 0, w, au.h); } // past the end of the song
-    for (let b = firstBar - (firstBar % every); b <= lastBar; b += every) { const px = Math.round(c.x(b * m.bar)) + 0.5; g.strokeStyle = '#1f2227'; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke(); g.fillStyle = C.faint; g.fillText(String(b + 1), px + 3, au.h - 6); }
-    const pts = au.points; const col = c.t.color || C.cyan;
+    if (c.x(end) < w) { g.fillStyle = C.pastEndSoft; g.fillRect(Math.max(G, c.x(end)), 0, w, au.h); } // past the end of the song
+    for (let b = firstBar - (firstBar % every); b <= lastBar; b += every) { const px = Math.round(c.x(b * m.bar)) + 0.5; g.strokeStyle = C.barMajor; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke(); g.fillStyle = C.faint; g.fillText(String(b + 1), px + 3, au.h - 6); }
+    const pts = au.points; const col = tone(c.t.color || C.cyan);
     const d = au.drag;
     if (!pts.length) {
       const py = Math.round(c.y(c.tg.now)) + 0.5; g.setLineDash([5, 5]); g.strokeStyle = C.faint; g.beginPath(); g.moveTo(G, py); g.lineTo(w, py); g.stroke(); g.setLineDash([]);
@@ -87,7 +88,7 @@ export function AutoEditor() {
       pts.forEach((pt, i) => { g.lineTo(c.x(pt.time), c.y(pt.value)); if (pt.hold && pts[i + 1]) g.lineTo(c.x(pts[i + 1].time), c.y(pt.value)); });
       g.lineTo(Math.max(w, c.x(pts[pts.length - 1].time)), c.y(pts[pts.length - 1].value)); g.stroke(); g.lineWidth = 1;
       const r = mobile ? 6.5 : 4.5;
-      for (const pt of pts) { g.fillStyle = d?.mode === 'point' && pt === d.point ? '#fff' : col; g.beginPath(); g.arc(c.x(pt.time), c.y(pt.value), r, 0, 7); g.fill(); if (pt.hold) { g.strokeStyle = '#fff'; g.strokeRect(c.x(pt.time) - r - 2, c.y(pt.value) - r - 2, 2 * r + 4, 2 * r + 4); } }
+      for (const pt of pts) { g.fillStyle = d?.mode === 'point' && pt === d.point ? C.ink : col; g.beginPath(); g.arc(c.x(pt.time), c.y(pt.value), r, 0, 7); g.fill(); if (pt.hold) { g.strokeStyle = C.ink; g.strokeRect(c.x(pt.time) - r - 2, c.y(pt.value) - r - 2, 2 * r + 4, 2 * r + 4); } }
     }
     const px = Math.round(c.x(nowTick())) + 0.5; g.strokeStyle = C.pink; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, au.h); g.stroke();
     g.restore();

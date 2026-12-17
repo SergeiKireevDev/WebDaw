@@ -6,7 +6,7 @@ import { Spotlight, type SpotlightActionData } from '@mantine/spotlight';
 import { IconSearch } from '@tabler/icons-react';
 import { get, set, useDaw } from '../state/store';
 import {
-  addTrack, api, cmd, copyClip, doRender, duplicateClip, enableMidi, findClip, importAudio, openComment, pasteClip, play, redo, selectionTarget,
+  addTrack, transportCall, cmd, copyClip, doRender, duplicateClip, enableMidi, findClip, importAudio, openComment, pasteClip, play, redo, selectionTarget,
   setCommentsOpen, setTab, setWebhook, splitClip, stop, toggleClipMute, toggleLoop, toggleRecord, track, undo, zoomToFit, arrangeWidth,
 } from '../state/actions';
 import { errMsg, toast } from '../lib/ui';
@@ -29,7 +29,7 @@ function actions(): A[] {
     { name: 'Import audio (WAV) to selected audio track', run: importAudio },
     { name: s.recording ? 'Stop recording' : 'Record microphone to selected audio track', hint: 'R', run: toggleRecord },
     { name: 'Enable MIDI keyboard input (plays the selected instrument track)', run: enableMidi },
-    { name: 'Stop all sound (panic)', run: () => api('/api/transport', { action: 'panic' }) },
+    { name: 'Stop all sound (panic)', run: () => transportCall({ action: 'panic' }) },
     { name: 'Zoom to fit song', run: () => zoomToFit(arrangeWidth()) },
   ];
   const synth = s.registry?.devices.find((d) => d.kind === 'synth');
