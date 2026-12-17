@@ -29,7 +29,7 @@ const drag = () => R.drag as Drag | null;
 // showComment() may ask to reveal notes before this view is mounted: keep the request.
 let pendingReveal: Note[] | null = null;
 let applyReveal: (() => void) | null = null;
-registerRevealNotes((notes) => { pendingReveal = notes; applyReveal?.(); bumpRedraw(); });
+registerRevealNotes((notes) => { pendingReveal = notes.length ? notes : null; applyReveal?.(); bumpRedraw(); });
 
 export function PianoRoll() {
   const mobile = useDaw((s) => s.mobile);

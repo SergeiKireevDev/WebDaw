@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { Button, Center, Code, Paper, PasswordInput, Stack, Text, Title } from '@mantine/core';
 
-export function Login({ message }: { message: string }) {
+/** `reload` restarts the app once the token is stored (replaceable in tests). */
+export function Login({ message, reload = () => location.reload() }: { message: string; reload?: () => void }) {
   const [v, setV] = useState('');
-  const go = () => { const t = v.trim(); if (t) { localStorage.setItem('daw-token', t); location.reload(); } };
+  const go = () => { const t = v.trim(); if (t) { localStorage.setItem('daw-token', t); reload(); } };
   return (
     <Center h="100dvh" p="md">
       <Paper withBorder p="xl" radius="md" maw={420} w="100%" bg="var(--bg2)">
