@@ -18,6 +18,9 @@ USAGE:
       endpoints (the auth URL is opened by the browser; the token and userinfo URLs are called by
       this server), e.g. to use tools/fake-google for a demo.
       DIR (default ./data) holds daw.sqlite (accounts and sharing), projects/<id>/ and samples/.
+      Each option can also come from the environment (handy in a container): $DAW_DATA,
+      $DAW_HOST, $DAW_PORT, $DAW_WEB, $DAW_PUBLIC_URL, $DAW_OAUTH_AUTH_URL, $DAW_OAUTH_TOKEN_URL,
+      $DAW_OAUTH_USERINFO_URL. A flag wins over its variable.
   daw import PROJECT_DIR --owner EMAIL [--name NAME] [--data DIR]
       Copy an existing project folder into the data directory, owned by EMAIL (a later sign-in
       with that address gets it). Prints the new project's id.
@@ -73,7 +76,7 @@ fn main() {
     let args = parse_args();
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     let project = PathBuf::from(args.flags.get("project").cloned().unwrap_or_else(|| "projects/default".into()));
-    let data = PathBuf::from(args.flags.get("data").cloned().unwrap_or_else(|| "data".into()));
+    let data = PathBuf::from(flag_or_env(&args, "data", "DAW_DATA").unwrap_or_else(|| "data".into()));
     // plugin child processes: these load plugin code so the server never has to
     if matches!(cmd, "plugin-scan" | "plugin-host" | "plugin-presets" | "plugin-preset") {
         let result = match (cmd, &args.pos[1..]) {
@@ -116,18 +119,21 @@ fn main() {
 }
 
 fn serve(args: &Args, data: &Path) -> anyhow::Result<()> {
-    let host = args.flags.get("host").cloned().unwrap_or_else(|| "127.0.0.1".into());
-    let port: u16 = args.flags.get("port").and_then(|p| p.parse().ok()).unwrap_or(7890);
-    let web = PathBuf::from(args.flags.get("web").cloned().unwrap_or_else(|| "ui/dist".into()));
+    let host = flag_or_env(args, "host", "DAW_HOST").unwrap_or_else(|| "127.0.0.1".into());
+    let port = match flag_or_env(args, "port", "DAW_PORT") {
+        Some(p) => p.trim().parse::<u16>().map_err(|_| anyhow::anyhow!("the port must be a number from 1 to 65535, not \"{p}\""))?,
+        None => 7890,
+    };
+    let web = PathBuf::from(flag_or_env(args, "web", "DAW_WEB").unwrap_or_else(|| "ui/dist".into()));
     // a server listening on every address is reached locally through the loopback one
     let local = if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host.as_str() };
     let local_url = if local.contains(':') { format!("http://[{local}]:{port}") } else { format!("http://{local}:{port}") };
-    let public_url = args.flags.get("public-url").cloned().unwrap_or(local_url).trim_end_matches('/').to_string();
+    let public_url = flag_or_env(args, "public-url", "DAW_PUBLIC_URL").unwrap_or(local_url).trim_end_matches('/').to_string();
     let oauth = match (flag_or_env(args, "oauth-client-id", "GOOGLE_CLIENT_ID"), flag_or_env(args, "oauth-client-secret", "GOOGLE_CLIENT_SECRET")) {
         (Some(id), Some(secret)) => {
             let mut p = OAuthProvider::google(&id, &secret);
-            for (flag, field) in [("oauth-auth-url", &mut p.auth_url), ("oauth-token-url", &mut p.token_url), ("oauth-userinfo-url", &mut p.userinfo_url)] {
-                if let Some(v) = args.flags.get(flag).filter(|v| !v.trim().is_empty()) {
+            for (flag, env, field) in [("oauth-auth-url", "DAW_OAUTH_AUTH_URL", &mut p.auth_url), ("oauth-token-url", "DAW_OAUTH_TOKEN_URL", &mut p.token_url), ("oauth-userinfo-url", "DAW_OAUTH_USERINFO_URL", &mut p.userinfo_url)] {
+                if let Some(v) = flag_or_env(args, flag, env) {
                     *field = v.trim().to_string();
                 }
             }

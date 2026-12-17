@@ -216,3 +216,34 @@ fn serve_with_sign_in_and_on_a_busy_port() {
     assert!(!o.status.success() && out(&o).contains("cannot listen"), "{}", out(&o));
     s.stop();
 }
+
+#[test]
+fn serve_configured_from_the_environment() {
+    // as in a container: no flags, every option from a variable
+    let data = tmp("serve-env");
+    let web = data.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<!doctype html><title>app</title>").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut child = Command::new(DAW).arg("serve")
+        .env("DAW_DATA", &data).env("DAW_HOST", "127.0.0.1").env("DAW_PORT", port.to_string()).env("DAW_WEB", &web)
+        .env("DAW_PUBLIC_URL", "https://daw.example/").env("GOOGLE_CLIENT_ID", "id").env("GOOGLE_CLIENT_SECRET", "secret")
+        .env("DAW_OAUTH_AUTH_URL", "https://accounts.example/auth").env("DAW_CLAP_INPROCESS", "1")
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let banner: Vec<String> = (0..4).map(|_| lines.next().unwrap().unwrap()).collect();
+    let banner = banner.join("\n");
+    assert!(banner.contains(&format!("serving {} on 127.0.0.1:{port}", data.display())), "{banner}");
+    assert!(banner.contains("App:  https://daw.example/"), "{banner}");
+    assert!(banner.contains("Sign-in: https://accounts.example/auth"), "{banner}");
+    std::thread::spawn(move || for _ in lines {});
+    let page = ureq::get(&format!("http://127.0.0.1:{port}/")).call().unwrap().into_string().unwrap();
+    assert!(page.contains("<title>app</title>"));
+    let server = Server { child, url: format!("http://127.0.0.1:{port}") };
+    server.stop();
+    // a flag wins over its variable, and a port that is not a number is refused clearly
+    let o = Command::new(DAW).args(["serve", "--port", "nope"]).env("DAW_PORT", "7890").env("DAW_DATA", &data).output().unwrap();
+    assert!(!o.status.success() && out(&o).contains("the port must be a number"), "{}", out(&o));
+    let o = Command::new(DAW).arg("serve").env("DAW_PORT", "99999").env("DAW_DATA", &data).output().unwrap();
+    assert!(!o.status.success() && out(&o).contains("not \"99999\""), "{}", out(&o));
+}

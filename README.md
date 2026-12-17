@@ -84,6 +84,28 @@ Render a project folder without a server:
 ./target/release/daw render --project projects/neon-drive --out neon.wav --oversample 2 --bits 24
 ```
 
+## Deploy with Docker
+
+Every commit on the default branch that passes CI is published as an image:
+`ghcr.io/clems4ever/webdaw:latest` (and `:sha-<commit>`). It holds the server and the web
+interface, keeps everything under `/data`, listens on port 7890 and is configured by environment
+variables (`DAW_PUBLIC_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`; see `daw` without
+arguments for the rest).
+
+`docker-compose.yml` runs it behind [Traefik](https://traefik.io) with HTTPS certificates from
+Let's Encrypt:
+
+```sh
+cp .env.example .env     # set DAW_DOMAIN, ACME_EMAIL and the Google OAuth client
+docker compose up -d
+```
+
+The domain's DNS must point at the machine, with ports 80 and 443 open (Let's Encrypt checks the
+domain over port 80). In Google Cloud, register `https://<DAW_DOMAIN>/auth/google/callback` as an
+authorized redirect URI of the OAuth client. To bring an existing song in:
+`docker compose exec daw daw import /path/in/container --owner you@example.com` (copy the folder
+into the `daw-data` volume first). Build the image yourself with `docker build -t webdaw .`.
+
 ## Connect an agent
 
 Every project has an agent token, shown in its Agents tab (the owner can replace it). For

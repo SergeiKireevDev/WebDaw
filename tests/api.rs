@@ -438,7 +438,9 @@ fn sample_libraries() {
     assert_eq!(s["bytes"], file.len());
     let sid = s["id"].as_str().unwrap().to_string();
     assert_eq!(ada.bytes("/api/samples?name=notes.txt", b"hello").status, 400);
-    assert_eq!(ada.bytes("/api/samples", &file).status, 400, "a name is required");
+    // a missing name is refused before the body is read; send a small one, or the client may
+    // still be writing when the server answers and closes (a broken pipe instead of the 400)
+    assert_eq!(ada.bytes("/api/samples", b"RIFF").status, 400, "a name is required");
     ada.bytes("/api/samples?name=snare.wav", &wav(0.1));
     let list = ada.get("/api/samples").json();
     assert_eq!(list.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["snare", "Kick 01"]);
