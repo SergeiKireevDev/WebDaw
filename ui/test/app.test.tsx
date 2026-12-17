@@ -62,7 +62,7 @@ describe('signing in', () => {
     go('/login?next=%2Flibrary');
     await renderUI(<App />);
     await until(() => location.pathname === '/library');
-    await until(() => text().includes('Sample library'));
+    await until(() => text().includes('Your sounds'));
   });
   test('next only leads to paths on this server', () => {
     expect(safeNext('/p/x')).toBe('/p/x');
@@ -99,7 +99,7 @@ describe('pages and the editor', () => {
     pushMeters({ bass: [1, 1] });
     await until(() => levels.bass && levels.bass.db[0] < -1);
     const ws = server.ws;
-    (await button('Back to projects')).click();
+    (await button('Web DAW — your projects')).click();
     await until(() => location.pathname === '/');
     expect(ws.readyState).toBe(3);
     expect(get()).toMatchObject({ pid: null, project: null, connected: false });

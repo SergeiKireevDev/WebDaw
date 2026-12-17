@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ActionIcon, Avatar, Badge, Button, Group, Loader, Menu, Modal, Stack, Text, TextInput, Title, Tooltip } from '@mantine/core';
+import { useEffect, useState } from 'react';
+import { ActionIcon, Avatar, Badge, Button, Group, Loader, Menu, Modal, SegmentedControl, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { IconDots, IconDoorExit, IconFolderOpen, IconPencil, IconPlus, IconSearch, IconTrash, IconUsers } from '@tabler/icons-react';
 import { useLocation } from 'wouter';
 import type { ProjectInfo } from '../../api/client';
@@ -7,15 +7,11 @@ import { useDaw, set } from '../../state/store';
 import { ago, createProject, deleteProject, listMembers, listProjects, removeMember, renameProject } from '../../state/session';
 import { askText, confirm, errMsg, toast } from '../../lib/ui';
 import { TopBar } from '../account/TopBar';
+import { PageHero } from '../PageHero';
+import { ProjectCover } from '../ProjectCover';
 import { initials } from '../account/UserMenu';
 import { ContributorsModal } from './ContributorsModal';
 import '../shell.css';
-
-/** A few bars drawn from the project id, so each card looks a little different. */
-function Art({ id }: { id: string }) {
-  const bars = useMemo(() => { let h = 0; for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0; return Array.from({ length: 22 }, (_, i) => 6 + ((h >> (i % 24)) + i * 7) % 22); }, [id]);
-  return <div className="pcard-art" aria-hidden>{bars.map((b, i) => <i key={i} style={{ height: b }} />)}</div>;
-}
 
 function Card({ p, onChanged, onOpen, onDelete }: { p: ProjectInfo; onChanged: () => void; onOpen: () => void; onDelete: () => void }) {
   const owner = p.role === 'owner';
@@ -28,26 +24,27 @@ function Card({ p, onChanged, onOpen, onDelete }: { p: ProjectInfo; onChanged: (
     if (!(await confirm('Leave project', `Leave “${p.name}”? You will need ${p.owner.name} to add you again.`, 'Leave', true))) return;
     try { await removeMember(p.id, useDaw.getState().me!.id); onChanged(); toast(`You left “${p.name}”.`); } catch (e) { toast(errMsg(e), 'err'); }
   };
+  const meta = [p.tempo != null && `${Math.round(p.tempo)} BPM`, p.bars != null && `${p.bars} bars`, p.tracks != null && `${p.tracks} track${p.tracks === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
   return (
     <div className="pcard" role="link" tabIndex={0} aria-label={`Open ${p.name}`} onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter') onOpen(); }}>
-      <Art id={p.id} />
-      <Group gap={8} wrap="nowrap" pr={28}>
-        <Text fw={600} truncate style={{ flex: 1 }}>{p.name}</Text>
-      </Group>
-      <Group gap={6}>
-        <Badge size="xs" variant="light" color={owner ? 'accent' : 'cyan'}>{p.role}</Badge>
-        <Text size="xs" c="dimmed" className="num">{[p.tempo != null && `${Math.round(p.tempo)} BPM`, p.bars != null && `${p.bars} bars`, p.tracks != null && `${p.tracks} tracks`].filter(Boolean).join(' · ')}</Text>
-      </Group>
-      <Group gap={8} justify="space-between" wrap="nowrap" mt="auto">
-        <Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
-          <Tooltip label={`Owner: ${p.owner.name}`}><Avatar size={20} radius="xl" src={p.owner.picture || undefined} color="accent">{initials(p.owner.name, p.owner.email)}</Avatar></Tooltip>
-          <Text size="xs" c="dimmed" truncate>{p.members > 1 ? `${p.members} contributors` : 'Only you'}</Text>
+      <div className="pcard-cover">
+        <ProjectCover id={p.id} className="pcard-art" />
+        {!owner && <Badge className="pcard-badge" size="sm" radius="sm" variant="filled" color="dark">Shared with you</Badge>}
+      </div>
+      <div className="pcard-body">
+        <Text fw={600} truncate className="pcard-name">{p.name}</Text>
+        <Text size="xs" c="dimmed" className="num" truncate>{meta || 'Empty song'}</Text>
+        <Group gap={8} justify="space-between" wrap="nowrap" mt={10}>
+          <Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
+            <Tooltip label={`Owner: ${p.owner.name}`}><Avatar size={22} radius="xl" src={p.owner.picture || undefined} color="accent">{initials(p.owner.name, p.owner.email)}</Avatar></Tooltip>
+            <Text size="xs" c="dimmed" truncate>{p.members > 1 ? `${p.members} contributors` : 'Only you'}</Text>
+          </Group>
+          <Text size="xs" c="dimmed" style={{ whiteSpace: 'nowrap' }}>Edited {ago(p.updated)}</Text>
         </Group>
-        <Text size="xs" c="dimmed" style={{ whiteSpace: 'nowrap' }}>edited {ago(p.updated)}</Text>
-      </Group>
+      </div>
       <div className="pcard-menu" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
         <Menu position="bottom-end" withinPortal>
-          <Menu.Target><ActionIcon size={26} aria-label={`More for ${p.name}`}><IconDots size={16} /></ActionIcon></Menu.Target>
+          <Menu.Target><ActionIcon size={28} radius="xl" variant="filled" color="dark" aria-label={`More for ${p.name}`}><IconDots size={16} /></ActionIcon></Menu.Target>
           <Menu.Dropdown>
             <Menu.Item leftSection={<IconFolderOpen size={15} />} onClick={onOpen}>Open</Menu.Item>
             {owner && <Menu.Item leftSection={<IconPencil size={15} />} onClick={rename}>Rename…</Menu.Item>}
@@ -62,6 +59,19 @@ function Card({ p, onChanged, onOpen, onDelete }: { p: ProjectInfo; onChanged: (
     </div>
   );
 }
+
+/** The first tile of the grid: start a new song. */
+function NewTile({ onClick }: { onClick: () => void }) {
+  return (
+    <UnstyledButton className="pcard pcard-new" onClick={onClick} aria-label="New project">
+      <span className="pcard-new-icon"><IconPlus size={22} /></span>
+      <Text fw={600}>New project</Text>
+      <Text size="xs" c="dimmed">An empty song, ready for ideas</Text>
+    </UnstyledButton>
+  );
+}
+
+const greeting = (h = new Date().getHours()) => (h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening');
 
 /** Deleting is confirmed by typing the project's name. */
 function DeleteModal({ p, onClose, onDeleted }: { p: ProjectInfo; onClose: () => void; onDeleted: () => void }) {
@@ -106,29 +116,46 @@ export function ProjectsHome() {
     setBusy(true);
     try { const p = await createProject(n); setCreating(false); setName(''); go(`/p/${p.id}`); } catch (e) { toast(errMsg(e), 'err'); } finally { setBusy(false); }
   };
-  const newBtn = <Button leftSection={<IconPlus size={16} />} color="accent" onClick={() => setCreating(true)}>New project</Button>;
+  const me = useDaw((s) => s.me);
+  const [filter, setFilter] = useState<'all' | 'mine' | 'shared'>('all');
+  const mine = (list || []).filter((p) => p.role === 'owner').length, shared = (list || []).length - mine;
+  const visible = shown.filter((p) => filter === 'all' || (filter === 'mine' ? p.role === 'owner' : p.role !== 'owner'));
+  const summary = list === null ? '' : list.length === 0 ? 'Your songs will live here.'
+    : [`${mine} project${mine === 1 ? '' : 's'} of yours`, shared ? `${shared} shared with you` : ''].filter(Boolean).join(' · ');
   return (
     <div className="page">
       <TopBar />
       <main className="page-body">
-        <Group justify="space-between" mb="lg" gap="sm">
-          <Title order={2} fw={650}>Projects</Title>
-          <Group gap="sm">
-            {(list?.length || 0) > 6 && <TextInput leftSection={<IconSearch size={15} />} placeholder="Search projects" value={q} onChange={(e) => setQ(e.currentTarget.value)} aria-label="Search projects" w={220} />}
-            {newBtn}
-          </Group>
-        </Group>
+        <PageHero
+          eyebrow={greeting()}
+          title={me ? me.name.split(' ')[0] : 'Projects'}
+          subtitle={summary}
+          actions={<>
+            {(list?.length || 0) > 6 && <TextInput leftSection={<IconSearch size={15} />} placeholder="Search projects" value={q} onChange={(e) => setQ(e.currentTarget.value)} aria-label="Search projects" className="hero-search" radius="xl" />}
+            <Button leftSection={<IconPlus size={16} />} variant="filled" color="accent" radius="xl" onClick={() => setCreating(true)} className="hero-cta">New project</Button>
+          </>}
+        />
         {err && <Text c="red" mb="md">{err}</Text>}
         {list === null && !err && <Group justify="center" py={60}><Loader color="accent" type="bars" size="sm" /></Group>}
-        {list && list.length === 0 && (
-          <div className="empty">
-            <Title order={3} fw={600}>Start your first project</Title>
-            <Text c="dimmed" maw={420}>A project is a song you can work on alone or with contributors — people you invite by email, and agents with the project's token.</Text>
-            {newBtn}
+        {list && list.length > 0 && (
+          <Group justify="space-between" mb="md" gap="sm">
+            <Text fw={600} size="sm" className="section-title">{filter === 'shared' ? 'Shared with you' : filter === 'mine' ? 'Your projects' : 'Recent'}</Text>
+            {mine > 0 && shared > 0 && (
+              <SegmentedControl size="xs" radius="xl" value={filter} onChange={(v) => setFilter(v as typeof filter)} aria-label="Show"
+                data={[{ value: 'all', label: 'All' }, { value: 'mine', label: 'Yours' }, { value: 'shared', label: 'Shared' }]} />
+            )}
+          </Group>
+        )}
+        {list && list.length > 0 && shown.length === 0 && <Text c="dimmed" mb="md">No project matches “{q}”.</Text>}
+        {list && (
+          <div className="pgrid">
+            {!q.trim() && filter !== 'shared' && <NewTile onClick={() => setCreating(true)} />}
+            {visible.map((p) => <Card key={p.id} p={p} onChanged={load} onOpen={() => go(`/p/${p.id}`)} onDelete={() => setDeleting(p)} />)}
           </div>
         )}
-        {list && list.length > 0 && shown.length === 0 && <Text c="dimmed">No project matches “{q}”.</Text>}
-        <div className="pgrid">{shown.map((p) => <Card key={p.id} p={p} onChanged={load} onOpen={() => go(`/p/${p.id}`)} onDelete={() => setDeleting(p)} />)}</div>
+        {list && list.length === 0 && (
+          <Text c="dimmed" size="sm" mt="lg" maw={520}>A project is a song you can work on alone or with contributors — people you invite by email, and agents with the project's token.</Text>
+        )}
       </main>
       <Modal opened={creating} onClose={() => setCreating(false)} title="New project">
         <form onSubmit={(e) => { e.preventDefault(); create(); }}>

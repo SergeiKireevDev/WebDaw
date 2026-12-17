@@ -20,7 +20,7 @@ beforeEach(async () => { history.replaceState(null, '', `/p/${PID}`); await load
 describe('editor header', () => {
   test('back goes to the projects', async () => {
     await renderUI(<Router><Header mobile={false} /></Router>);
-    (await btn('Back to projects')).click();
+    (await btn('Web DAW — your projects')).click();
     expect(location.pathname).toBe('/');
   });
   test('the owner renames the project in place; Escape and an unchanged name do nothing', async () => {

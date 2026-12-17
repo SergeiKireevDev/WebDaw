@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Group, Loader, Progress, Stack, Text, TextInput, Title } from '@mantine/core';
+import { Button, Group, Loader, Progress, Stack, Text, TextInput } from '@mantine/core';
 import { IconSearch, IconUpload } from '@tabler/icons-react';
 import type { Sample } from '../../api/client';
 import { listSamples, uploadSample } from '../../state/session';
 import { errMsg, toast } from '../../lib/ui';
 import { TopBar } from '../account/TopBar';
+import { PageHero } from '../PageHero';
 import { SampleList } from './SampleList';
 import '../shell.css';
 
@@ -57,19 +58,18 @@ export function LibraryPage() {
     <div className="page">
       <TopBar />
       <main className="page-body">
-        <Group justify="space-between" mb="lg" gap="sm">
-          <div>
-            <Title order={2} fw={650}>Sample library</Title>
-            <Text size="sm" c="dimmed">Your own sounds. Using one in a project copies it there, so every contributor hears it.</Text>
-          </div>
-          {(samples?.length || 0) > 0 && <TextInput leftSection={<IconSearch size={15} />} placeholder="Search samples" value={q} onChange={(e) => setQ(e.currentTarget.value)} aria-label="Search samples" w={220} />}
-        </Group>
+        <PageHero
+          eyebrow="Library"
+          title="Your sounds"
+          subtitle={samples && samples.length ? `${samples.length} sample${samples.length === 1 ? '' : 's'} · using one in a project copies it there, so every contributor hears it` : 'Using a sample in a project copies it there, so every contributor hears it.'}
+          actions={(samples?.length || 0) > 0 ? <TextInput leftSection={<IconSearch size={15} />} placeholder="Search samples" value={q} onChange={(e) => setQ(e.currentTarget.value)} aria-label="Search samples" className="hero-search" radius="xl" /> : undefined}
+        />
         <Stack gap="lg">
           <DropZone onFiles={add} busy={busy} />
           {err && <Text c="red">{err}</Text>}
           {samples === null && !err && <Group justify="center" py={40}><Loader color="accent" type="bars" size="sm" /></Group>}
           {samples && samples.length === 0 && <Text c="dimmed" ta="center">No samples yet. Add WAV files above.</Text>}
-          {samples && <SampleList samples={samples} query={q} onChanged={load} />}
+          {samples && samples.length > 0 && <div className="panel"><SampleList samples={samples} query={q} onChanged={load} /></div>}
           {samples && samples.length > 0 && <Button variant="subtle" color="gray" size="xs" onClick={load} style={{ alignSelf: 'center' }}>Refresh</Button>}
         </Stack>
       </main>

@@ -1,38 +1,92 @@
-/* the pages around the editor: sign-in, projects, library */
+/* The pages around the editor (sign-in, projects, library) and what they share with it: the top
+   bar's height, surface, mark and account menu. Colours come from the theme variables, so the
+   same rules serve the light and the dark scheme. */
+
 .page { min-height: 100dvh; display: flex; flex-direction: column; background: var(--bg); overflow: auto; }
-.page-body { width: 100%; max-width: 1180px; margin: 0 auto; padding: 28px 24px 48px; flex: 1; }
-.topbar { height: 56px; flex: none; display: flex; align-items: center; gap: 18px; padding: 0 18px; background: var(--bg2); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.page-body { width: 100%; max-width: 1160px; margin: 0 auto; padding: 8px 28px 64px; flex: 1; }
+
+/* ------------------------------------------------------------------ top bar */
+.topbar { height: var(--header-h); flex: none; display: flex; align-items: center; gap: 20px; padding: 0 20px 0 14px;
+  background: color-mix(in srgb, var(--bg2) 88%, transparent); backdrop-filter: saturate(1.4) blur(10px);
+  border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 10; }
+.homemark { display: flex; align-items: center; gap: 10px; padding: 4px 8px 4px 4px; border-radius: 10px; flex: none; }
+.homemark:hover { background: var(--bg3); }
+.homemark-name { letter-spacing: .01em; }
 .topnav-row { display: flex; gap: 2px; }
-.topnav { padding: 6px 12px; border-radius: 7px; font-size: 13px; font-weight: 500; color: var(--dim); }
+.topnav { padding: 7px 13px; border-radius: 999px; font-size: 13px; font-weight: 500; color: var(--dim); }
 .topnav:hover { color: var(--text); background: var(--bg3); }
 .topnav[data-active] { color: var(--text); background: var(--accent-soft); }
 
-.signin { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px 16px; position: relative; overflow: auto;
-  background: radial-gradient(1200px 600px at 50% -10%, var(--accent-soft), transparent 70%), var(--bg); }
-.signin-card { width: 100%; max-width: 400px; background: var(--bg2); box-shadow: 0 24px 60px rgba(0, 0, 0, .25); }
-.signin-theme { position: absolute; top: 14px; right: 14px; }
-.signin-foot { margin-top: 18px; }
+/* --------------------------------------------------------------------- hero */
+.hero { position: relative; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; flex-wrap: wrap;
+  margin: 20px 0 30px; padding: 34px 34px 30px; border-radius: 20px; overflow: hidden; border: 1px solid var(--line);
+  background:
+    radial-gradient(520px 260px at 0% 0%, color-mix(in srgb, var(--accent) 24%, transparent), transparent 70%),
+    radial-gradient(420px 240px at 100% 110%, color-mix(in srgb, #f0569e 16%, transparent), transparent 70%),
+    var(--bg2); }
+.hero-text { min-width: 0; }
+.hero-eyebrow { font-size: 12px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); margin-bottom: 6px; }
+.hero-title { font-size: clamp(28px, 4vw, 38px); font-weight: 680; letter-spacing: -.02em; line-height: 1.1; color: var(--text); }
+.hero-sub { margin-top: 8px; font-size: 14px; color: var(--dim); max-width: 620px; }
+.hero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hero-search { width: 240px; }
+.section-title { color: var(--text); letter-spacing: .01em; }
 
-.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
-.pcard { position: relative; display: flex; flex-direction: column; gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg2); cursor: pointer; transition: border-color 100ms, transform 100ms, box-shadow 100ms; text-align: left; min-height: 148px; }
-.pcard:hover { border-color: var(--accent); box-shadow: 0 6px 22px rgba(0, 0, 0, .18); }
+/* -------------------------------------------------------------------- cards */
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px; }
+.pcard { position: relative; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 16px; background: var(--bg2);
+  cursor: pointer; text-align: left; overflow: hidden; transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease; }
+.pcard:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); box-shadow: 0 14px 34px -14px rgba(20, 12, 60, .45); }
 .pcard:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.pcard-art { height: 38px; border-radius: 8px; background: linear-gradient(90deg, var(--accent-soft), transparent); display: flex; align-items: flex-end; gap: 3px; padding: 6px 8px; overflow: hidden; }
-.pcard-art i { display: block; width: 4px; border-radius: 2px; background: var(--accent); opacity: .7; }
-.pcard-menu { position: absolute; top: 10px; right: 10px; }
-.empty { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 64px 16px; border: 1px dashed var(--line); border-radius: 14px; text-align: center; }
+.pcard-cover { position: relative; height: 128px; }
+.pcard-art { width: 100%; height: 100%; }
+.pcard-badge { position: absolute; left: 12px; bottom: 12px; background: rgba(10, 11, 13, .55) !important; backdrop-filter: blur(6px); text-transform: none; font-weight: 600; }
+.pcard-body { padding: 14px 16px 15px; display: flex; flex-direction: column; gap: 3px; }
+.pcard-name { font-size: 15px; letter-spacing: -.005em; }
+.pcard-menu { position: absolute; top: 10px; right: 10px; opacity: 0; transition: opacity 120ms; }
+.pcard-menu .mantine-ActionIcon-root { background: rgba(10, 11, 13, .45); backdrop-filter: blur(6px); color: #fff; }
+.pcard:hover .pcard-menu, .pcard:focus-within .pcard-menu, .pcard-menu:has([aria-expanded="true"]) { opacity: 1; }
+@media (hover: none) { .pcard-menu { opacity: 1; } }
 
-.drop { border: 1.5px dashed var(--line); border-radius: 12px; padding: 22px; text-align: center; transition: border-color 100ms, background 100ms; cursor: pointer; }
-.drop[data-over] { border-color: var(--accent); background: var(--accent-soft); }
-.srow { display: grid; grid-template-columns: 36px minmax(0, 1fr) 160px auto; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 9px; }
+.pcard-new { align-items: center; justify-content: center; gap: 6px; min-height: 236px; border-style: dashed; border-width: 1.5px; background: transparent; }
+.pcard-new:hover { background: var(--accent-soft); }
+.pcard-new-icon { display: grid; place-items: center; width: 48px; height: 48px; margin-bottom: 6px; border-radius: 50%; color: #fff;
+  background: linear-gradient(135deg, #5b3ff0, #f0569e); box-shadow: 0 8px 22px -8px rgba(91, 63, 240, .7); }
+
+/* -------------------------------------------------------------- library etc */
+.panel { border: 1px solid var(--line); border-radius: 16px; background: var(--bg2); padding: 8px; }
+.drop { border: 1.5px dashed var(--line); border-radius: 16px; padding: 26px; text-align: center; transition: border-color 100ms, background 100ms; cursor: pointer; background: var(--bg2); }
+.drop:hover, .drop[data-over] { border-color: var(--accent); background: var(--accent-soft); }
+.srow { display: grid; grid-template-columns: 36px minmax(0, 1fr) 160px auto; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px; }
 .srow:hover { background: var(--bg3); }
 .srow canvas { width: 160px; height: 34px; display: block; }
 [data-compact] .srow { grid-template-columns: 30px minmax(0, 1fr) auto; }
 [data-compact] .srow canvas { display: none; }
+
+/* ------------------------------------------------------------------ sign-in */
+.signin { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px 16px; position: relative; overflow: auto;
+  background: radial-gradient(900px 520px at 50% -10%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%), var(--bg); }
+.signin-card { width: 100%; max-width: 400px; background: var(--bg2); box-shadow: 0 24px 60px rgba(0, 0, 0, .25); border-radius: 20px !important; }
+.signin-theme { position: absolute; top: 14px; right: 14px; }
+.signin-foot { margin-top: 18px; }
+.empty { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 64px 16px; border: 1px dashed var(--line); border-radius: 16px; text-align: center; }
+
+/* -------------------------------------------------------------------- phone */
 @media (max-width: 48em) {
-  .page-body { padding: 18px 14px 40px; }
-  .pgrid { grid-template-columns: 1fr; }
+  .page-body { padding: 4px 14px 48px; }
+  .topbar { gap: 8px; padding: 0 10px 0 8px; }
+  .homemark-name { display: none; }
+  .hero { margin: 12px 0 20px; padding: 24px 20px 20px; border-radius: 18px; align-items: stretch; flex-direction: column; gap: 18px; }
+  .hero-actions { flex-direction: column; align-items: stretch; }
+  .hero-search { width: 100%; }
+  .hero-cta { width: 100%; }
+  .pgrid { grid-template-columns: 1fr; gap: 14px; }
+  .pcard-cover { height: 112px; }
+  .pcard-new { min-height: 0; flex-direction: row; justify-content: flex-start; padding: 14px 16px; gap: 12px; }
+  .pcard-new .pcard-new-icon { width: 38px; height: 38px; margin: 0; }
+  .pcard-new > :last-child { display: none; }
   .srow { grid-template-columns: 32px minmax(0, 1fr) auto; }
   .srow canvas { display: none; }
-  .topbar { gap: 10px; padding: 0 12px; }
 }
+/* on a phone the band's full-width button is the way to start a project */
+@media (max-width: 48em) { .pcard-new { display: none; } }

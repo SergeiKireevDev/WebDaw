@@ -22,10 +22,13 @@ describe('projects home', () => {
     await renderUI(<ProjectsHome />);
     await until(() => text().includes('Night Drive'));
     expect(text()).toContain('120 BPM · 8 bars · 8 tracks');
-    expect(text()).toContain('edited 3 h ago');
+    expect(text()).toContain('Edited 3 h ago');
     expect(text()).toContain('3 contributors');
-    const cards = [...document.querySelectorAll('.pcard')];
-    expect(cards[0].textContent).toContain('owner'); expect(cards[1].textContent).toContain('editor');
+    // the grid starts with the new-project tile; projects shared with you say so on their cover
+    expect(document.querySelector('.pgrid > .pcard-new')).not.toBeNull();
+    const cards = [...document.querySelectorAll('.pcard:not(.pcard-new)')];
+    expect(cards[0].textContent).not.toContain('Shared with you'); expect(cards[1].textContent).toContain('Shared with you');
+    expect(cards[0].querySelector('svg')).not.toBeNull(); // its cover
     expect(document.title).toBe('Projects — Web DAW');
   });
   test('a card opens its project, by click or by Enter', async () => {
@@ -121,7 +124,8 @@ describe('projects home', () => {
   test('an empty list invites the first project; a failed load says why', async () => {
     server.projects = [];
     const r = await renderUI(<ProjectsHome />);
-    await until(() => text().includes('Start your first project'));
+    await until(() => text().includes('Your songs will live here.'));
+    expect(document.querySelector('.pcard-new')).not.toBeNull();
     await r.unmount();
     server.failures['/api/projects'] = [500, 'database offline'];
     await renderUI(<ProjectsHome />);

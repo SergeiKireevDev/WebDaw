@@ -3,7 +3,7 @@ import { ActionIcon, Avatar, Badge, Box, Button, Divider, Drawer, Group, Indicat
 import { useLocation } from 'wouter';
 import { spotlight } from '@mantine/spotlight';
 import {
-  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconChevronLeft, IconDots, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
+  IconArrowBackUp, IconArrowForwardUp, IconBooks, IconDots, IconDownload, IconLayoutGrid, IconUsers, IconHeadphones, IconHeadphonesOff, IconHelp, IconMenu2, IconMessages,
   IconPlayerPauseFilled, IconPlayerPlayFilled, IconPlayerStopFilled, IconRepeat, IconSearch,
 } from '@tabler/icons-react';
 import { get, onFrame, set, useDaw } from '../state/store';
@@ -12,6 +12,8 @@ import { PPQ, meter } from '../lib/util';
 import { openHelp } from './Help';
 import { MonitorVolume } from './MonitorVolume';
 import { UserMenu, initials } from './account/UserMenu';
+import { HomeMark } from './account/TopBar';
+import { ProjectCover } from './ProjectCover';
 import { renameProject } from '../state/session';
 import { errMsg, toast } from '../lib/ui';
 import './header.css';
@@ -107,7 +109,6 @@ function Brand({ back = true }: { back?: boolean }) {
   const owner = info?.role === 'owner';
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
-  const [, go] = useLocation();
   const save = async () => {
     setEditing(false);
     const n = draft.trim();
@@ -117,7 +118,8 @@ function Brand({ back = true }: { back?: boolean }) {
   const status = `${ok ? 'Saved' : 'Reconnecting…'} · revision ${rev}${owner ? ' · click to rename' : ''}`;
   return (
     <Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
-      {back && <Tooltip label="Back to your projects"><ActionIcon size={32} onClick={() => go('/')} aria-label="Back to projects"><IconChevronLeft size={19} /></ActionIcon></Tooltip>}
+      {back && <><HomeMark label={false} /><span className="crumb-sep" aria-hidden>/</span></>}
+      {info && <ProjectCover id={info.id} mini className="crumb-cover" />}
       {editing
         ? <TextInput size="xs" value={draft} autoFocus onChange={(e) => setDraft(e.currentTarget.value)} onBlur={save} aria-label="Project name" w={200}
             onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { setDraft(name); setEditing(false); } e.stopPropagation(); }} />
@@ -202,15 +204,14 @@ export function Header({ mobile }: { mobile: boolean }) {
   const openComments = useDaw((s) => s.comments.filter((c) => c.reaction?.reaction !== 'cleared').length);
   const [menu, setMenu] = useState(false);
 
-  const undoBtn = <Tooltip label="Undo (Ctrl+Z)"><ActionIcon size={mobile ? 40 : 30} disabled={!canUndo} onClick={() => undo(false)} aria-label="Undo"><IconArrowBackUp size={mobile ? 20 : 17} /></ActionIcon></Tooltip>;
 
   if (mobile) {
     return (
       <header className="hdr hdr-m">
+        <HomeMark label={false} />
         <Transport big />
         <Display compact />
         <Box style={{ flex: 1 }} />
-        {undoBtn}
         <Indicator disabled={!openComments} label={openComments} size={16} color="accent" offset={5}>
           <ActionIcon size={40} onClick={() => setMenu(true)} aria-label="Menu"><IconMenu2 size={21} /></ActionIcon>
         </Indicator>
@@ -218,7 +219,10 @@ export function Header({ mobile }: { mobile: boolean }) {
           <Stack gap="lg">
             <Display />
             <Group gap="xs" grow>
+              <Button leftSection={<IconArrowBackUp size={16} />} disabled={!canUndo} onClick={() => undo(false)}>Undo</Button>
               <Button leftSection={<IconArrowForwardUp size={16} />} disabled={!canRedo} onClick={redo}>Redo</Button>
+            </Group>
+            <Group gap="xs" grow>
               <Button leftSection={audio ? <IconHeadphones size={16} /> : <IconHeadphonesOff size={16} />} onClick={() => (audio ? audioOff() : audioOn())} color={audio ? 'accent' : undefined} variant={audio ? 'light' : 'default'}>{audio ? 'Audio on' : 'Audio off'}</Button>
             </Group>
             <Stack gap={4}><Text className="label">Listening volume</Text><MonitorVolume wide /></Stack>
