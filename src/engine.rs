@@ -295,8 +295,13 @@ impl Engine {
         self.sr * 60.0 / (self.project.tempo * PPQ as f64)
     }
 
+    /// The playhead in ticks. A tick rarely falls exactly on a sample (at 124 BPM one is about
+    /// 24.2 samples), so seeking to a bar lands a fraction of a tick early; a position within half
+    /// a sample of a whole tick is that tick, so "2.1.0" reads back as 2.1.0 and not 1.4.959.
     pub fn position_ticks(&self) -> f64 {
-        self.pos as f64 / self.samples_per_tick()
+        let spt = self.samples_per_tick();
+        let t = self.pos as f64 / spt;
+        if (t - t.round()).abs() * spt <= 0.5 { t.round() } else { t }
     }
 
     /// Output delay of the whole graph in samples (e.g. the master limiter's lookahead).
@@ -536,6 +541,7 @@ impl Engine {
 
     /// Solo rules. A soloed source is heard through all its routes. A soloed bus is heard with
     /// everything that feeds it, but those feeders' other routes (their dry path) stay closed.
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn compute_solo(&mut self, project: &Project) {
         let n = self.tracks.len();
         let any_solo = project.tracks.iter().any(|t| t.solo && t.kind != TrackKind::Master);
@@ -633,6 +639,7 @@ impl Engine {
         self.order = order;
     }
 
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn compute_latency(&mut self) {
         let n = self.tracks.len();
         let mut max_in = vec![0usize; n];

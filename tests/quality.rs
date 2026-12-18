@@ -16,8 +16,8 @@ fn project(cmds: Value) -> Project {
     p
 }
 
-fn opts(p: &Project, bars: i64, os: usize) -> RenderOpts {
-    RenderOpts { from: 0, to: bars * 3840, tail: 0.5, oversample: os, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(p) }
+fn opts(bars: i64, os: usize) -> RenderOpts {
+    RenderOpts { from: 0, to: bars * 3840, tail: 0.5, oversample: os, sample_rate: None, tracks: vec![], dry_master: false }
 }
 
 fn song() -> Project {
@@ -41,8 +41,8 @@ fn song() -> Project {
 #[test]
 fn renders_are_deterministic() {
     let p = song();
-    let a = render(&p, Path::new("."), &opts(&p, 2, 2));
-    let b = render(&p, Path::new("."), &opts(&p, 2, 2));
+    let a = render(&p, Path::new("."), &opts(2, 2));
+    let b = render(&p, Path::new("."), &opts(2, 2));
     assert_eq!(a.frames.len(), b.frames.len());
     assert!(a.frames.iter().zip(b.frames.iter()).all(|(x, y)| x == y), "two renders of the same project differ");
     let st = analyze::analyze(&a.frames, a.sample_rate);
@@ -53,7 +53,7 @@ fn renders_are_deterministic() {
 #[test]
 fn limiter_holds_the_ceiling() {
     let p = song();
-    let r = render(&p, Path::new("."), &opts(&p, 2, 1));
+    let r = render(&p, Path::new("."), &opts(2, 1));
     let peak = r.frames.iter().fold(0.0f64, |m, f| m.max(f[0].abs()).max(f[1].abs()));
     let ceiling = db_to_gain(-1.0);
     assert!(peak <= ceiling + 1e-9, "peak {peak} exceeds ceiling {ceiling}");
@@ -69,7 +69,7 @@ fn note_starts_are_sample_accurate() {
             {"cmd":"add_track","name":"Drums","instrument":"drums"},
             {"cmd":"add_clip","track":"drums","start":"1.1.0","length":"1b","notes":"kick 1.2.0 1/16"},
         ]));
-        let r = render(&p, Path::new("."), &opts(&p, 1, 1));
+        let r = render(&p, Path::new("."), &opts(1, 1));
         let first = r.frames.iter().position(|f| f[0].abs() > 1e-9).expect("kick is audible");
         assert_eq!(first, expect, "kick at beat 2 of {tempo} BPM should start at sample {expect}");
     }
@@ -89,8 +89,8 @@ fn latency_is_compensated() {
     let plain = project(base.clone());
     let mut with = project(base);
     apply_command(&mut with, &json!({"cmd":"add_device","track":"b","kind":"saturator","params":{"mix":0.0}})).unwrap();
-    let a = render(&plain, Path::new("."), &opts(&plain, 1, 1));
-    let b = render(&with, Path::new("."), &opts(&with, 1, 1));
+    let a = render(&plain, Path::new("."), &opts(1, 1));
+    let b = render(&with, Path::new("."), &opts(1, 1));
     let mut max_diff: f64 = 0.0;
     let mut peak: f64 = 0.0;
     for (x, y) in a.frames.iter().zip(b.frames.iter()) {
@@ -140,9 +140,9 @@ fn oscillator_aliasing_is_low() {
         {"cmd":"add_clip","track":"saw","start":"1.1.0","length":"2b","notes":"C7 1.1.0 2b"},
     ]));
     let f0 = midi_to_hz(96.0);
-    let r1 = render(&p, Path::new("."), &opts(&p, 2, 1));
-    let r2 = render(&p, Path::new("."), &opts(&p, 2, 2));
-    let r4 = render(&p, Path::new("."), &opts(&p, 2, 4));
+    let r1 = render(&p, Path::new("."), &opts(2, 1));
+    let r2 = render(&p, Path::new("."), &opts(2, 2));
+    let r4 = render(&p, Path::new("."), &opts(2, 4));
     let a1 = alias_level(&r1.frames, 48000.0, f0);
     let a2 = alias_level(&r2.frames, 48000.0, f0);
     let a4 = alias_level(&r4.frames, 48000.0, f0);
@@ -162,7 +162,7 @@ fn saturator_does_not_alias() {
         {"cmd":"add_clip","track":"sine","start":"1.1.0","length":"2b","notes":"D#8 1.1.0 2b"},
     ]));
     let f0 = midi_to_hz(111.0);
-    let r = render(&p, Path::new("."), &opts(&p, 2, 1));
+    let r = render(&p, Path::new("."), &opts(2, 1));
     let a = alias_level(&r.frames, 48000.0, f0);
     println!("saturator aliasing at 24 dB drive on a {f0:.0} Hz sine: {a:.1} dB");
     assert!(a < -55.0, "saturator aliasing too high: {a:.1} dB");
@@ -195,7 +195,7 @@ fn sidechain_ducks_the_pad() {
         ]))
     };
     let stem = |p: &Project| {
-        let mut o = opts(p, 2, 1);
+        let mut o = opts(2, 1);
         o.tracks = vec!["pad".into()];
         let r = render(p, Path::new("."), &o);
         (r.frames.iter().map(|f| f[0] * f[0]).sum::<f64>() / r.frames.len() as f64).sqrt()
@@ -218,7 +218,7 @@ fn solo_and_stems_follow_routing() {
         {"cmd":"add_clip","track":"wet","start":"1.1.0","length":"1b","notes":"G4 1.3.0 1/2"},
     ]));
     let rms = |tracks: &[&str]| {
-        let mut o = opts(&p, 1, 1);
+        let mut o = opts(1, 1);
         o.tracks = tracks.iter().map(|s| s.to_string()).collect();
         let r = render(&p, Path::new("."), &o);
         (r.frames.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f64>() / r.frames.len() as f64).sqrt()
@@ -230,9 +230,9 @@ fn solo_and_stems_follow_routing() {
     assert!(verb > 0.0005 && verb < wet * 0.95 && verb < all * 0.9, "bus stem should contain only the reverb return");
     // stems of the two sources add up to the whole mix (no master effects here)
     let sum_stems = {
-        let render_one = |t: &str| { let mut o = opts(&p, 1, 1); o.tracks = vec![t.into()]; render(&p, Path::new("."), &o).frames };
+        let render_one = |t: &str| { let mut o = opts(1, 1); o.tracks = vec![t.into()]; render(&p, Path::new("."), &o).frames };
         let (a, b) = (render_one("dry"), render_one("wet"));
-        let full = render(&p, Path::new("."), &opts(&p, 1, 1)).frames;
+        let full = render(&p, Path::new("."), &opts(1, 1)).frames;
         full.iter().zip(a.iter().zip(b.iter())).map(|(f, (x, y))| (f[0] - x[0] - y[0]).abs()).fold(0.0, f64::max)
     };
     assert!(sum_stems < 1e-9, "stems do not sum to the mix: residual {sum_stems}");
@@ -292,7 +292,7 @@ fn audio_clips_stretch_split_and_mute() {
         {"cmd":"add_audio_clip","track":"vox","path":"audio/tone.wav","start":"1.1.0","length":"1b","stretch":2.0},
     ]);
     let p = project(base.clone());
-    let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(&p) };
+    let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false };
     let r = render(&p, &dir, &o);
     // the 1 s file stretched 2x fills the 2 s bar at the original pitch
     let late = &r.frames[72000..96000 - 480];
@@ -374,7 +374,7 @@ fn trim_clip_moves_the_left_edge_only() {
         {"cmd":"add_track","name":"Bass","preset":"saw_bass"},
         {"cmd":"add_clip","track":"bass","start":"1.1.0","length":"2b","loop":"1b","pattern":{"step":"1/8","A1":"x.x.x.x."}},
     ]));
-    let o = opts(&song, 2, 1);
+    let o = opts(2, 1);
     let mut cut = song.clone();
     apply_command(&mut cut, &json!({"cmd":"trim_clip","clip":"bass/clip","start":"2.1.0"})).unwrap();
     let c = cut.track("bass").unwrap().clips[0].clone();
@@ -411,7 +411,7 @@ fn sampler_maps_keys_velocity_layers_and_round_robin() {
             {"cmd":"add_track","name":"Keys","instrument":"sampler","zones":zones},
             {"cmd":"add_clip","track":"keys","start":"1.1.0","length":"1b","notes":notes.join("; ")},
         ]));
-        let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(&p) };
+        let o = RenderOpts { from: 0, to: 3840, tail: 0.1, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false };
         (render(&p, &dir, &o), p)
     };
     // frequency of the note that starts at beat `b` (0-based), from zero crossings over 200 ms

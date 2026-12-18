@@ -1,0 +1,12 @@
+# only what the image is built from
+.git
+.github
+**/node_modules
+target
+ui/dist
+ui/coverage
+data
+projects
+assets
+*.wav
+*.log

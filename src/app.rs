@@ -23,6 +23,8 @@ pub enum Ctl {
     Probe(Vec<(String, bool)>),
     /// Set a parameter on the running graph only (heard while a control is dragged).
     Param { device: String, name: String, value: f64 },
+    /// The project is being closed: the playback thread ends.
+    Shutdown,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -32,11 +34,14 @@ pub struct Transport {
     pub loop_range: Option<(i64, i64)>,
 }
 
+/// One open project: its song, its live playback, and the clients connected to it.
 pub struct App {
+    /// The project's id (its folder name under `<data>/projects/`).
+    pub id: String,
+    /// Where its API lives, e.g. `/api/projects/<id>`: links handed to clients start with it.
+    pub base: String,
     pub store: Mutex<Store>,
     pub dir: PathBuf,
-    pub web_dir: PathBuf,
-    pub token: String,
     /// JSON events for every connected client.
     pub events: broadcast::Sender<String>,
     /// Interleaved stereo f32 PCM chunks at the project sample rate.
@@ -47,13 +52,16 @@ pub struct App {
     pub listeners: AtomicUsize,
     /// WebSocket session that last chose the watched devices (0 = none).
     pub probe_owner: std::sync::atomic::AtomicU64,
-    /// Where comments are posted (see `server::post_comment`). None until one is configured.
+    /// WebSocket clients connected now (the project is not closed while there are any).
+    pub clients: AtomicUsize,
+    /// Where comments are posted (see `web::post_comment`). None until one is configured.
     pub webhook: Mutex<Option<String>>,
     /// The latest comments sent from this project, kept so they can be listed and reacted to.
     /// Saved in the project's `.comments.json` (see `save_comments`).
     pub comments: Mutex<Vec<Value>>,
-    /// This server's own address as seen from this machine, for the links it hands out.
-    pub local_url: Mutex<String>,
+    /// The address the webhook's receiver reacts to a comment at, e.g.
+    /// `https://daw.example.com/hooks/projects/<id>/comments`.
+    pub hooks_url: String,
 }
 
 /// A webhook address as given by a person: trimmed, and http(s) only. Empty means "none".
@@ -78,26 +86,31 @@ fn load_comments(dir: &std::path::Path) -> Vec<Value> {
 }
 
 impl App {
-    pub fn new(store: Store, web_dir: PathBuf, token: String) -> Arc<App> {
+    /// Open a project. `public_url` is this server's address as its users reach it (for links
+    /// handed to webhook receivers); the project's webhook is read from its `.webhook` file.
+    pub fn new(id: &str, store: Store, public_url: &str) -> Arc<App> {
         let (events, _) = broadcast::channel(512);
         let (audio, _) = broadcast::channel(256);
         let (tx, rx) = mpsc::channel();
         let dir = store.dir.clone();
         let comments = load_comments(&dir);
+        // a file that no longer holds an address is ignored: the UI can set a new one
+        let webhook = std::fs::read_to_string(dir.join(".webhook")).ok().and_then(|u| check_webhook(&u).ok().flatten());
         let app = Arc::new(App {
+            id: id.to_string(),
+            base: format!("/api/projects/{id}"),
             store: Mutex::new(store),
             dir,
-            web_dir,
-            token,
             events,
             audio,
             ctl: Mutex::new(tx),
             transport: Mutex::new(Transport::default()),
             listeners: AtomicUsize::new(0),
             probe_owner: std::sync::atomic::AtomicU64::new(0),
-            webhook: Mutex::new(None),
+            clients: AtomicUsize::new(0),
+            webhook: Mutex::new(webhook),
             comments: Mutex::new(comments),
-            local_url: Mutex::new("http://127.0.0.1:7890".into()),
+            hooks_url: format!("{}/hooks/projects/{id}/comments", public_url.trim_end_matches('/')),
         });
         let a = app.clone();
         std::thread::Builder::new().name("playback".into()).spawn(move || playback(a, rx)).expect("spawn playback thread");
@@ -234,8 +247,8 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
                     engine.live_param(&device, &name, value);
                     quiet_since = Instant::now();
                 }
+                Ok(Ctl::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
         // pick up project changes

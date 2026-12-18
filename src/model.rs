@@ -329,7 +329,7 @@ pub fn unique_id(base: &str, taken: &[String]) -> String {
     let mut n = 2;
     loop {
         let cand = format!("{base}-{n}");
-        if !taken.iter().any(|t| *t == cand) {
+        if !taken.contains(&cand) {
             return cand;
         }
         n += 1;

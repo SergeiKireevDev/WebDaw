@@ -130,7 +130,7 @@ fn worker(id: u64, mode: &str, n: usize, secs: f64, all: &[PathBuf]) -> Stats {
         if std::env::var_os("BENCH_VERBOSE").is_some() {
             eprintln!("{:7.2} ms  rms {:8.5}  pitch {pitch}  {label}", st.render.last().unwrap() * 1e3, rms);
         }
-        if !(rms > 1e-3) {
+        if rms.is_nan() || rms <= 1e-3 {
             st.silent += 1; // below -60 dBFS, or not finite
         }
     }

@@ -12,6 +12,7 @@ target/
 .comments.json
 .env
 .env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -26,3 +27,4 @@ node_modules/
 *.swp
 *~
 .DS_Store
+/data/
