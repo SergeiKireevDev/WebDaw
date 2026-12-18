@@ -102,6 +102,76 @@ describe('timeline with the mouse', () => {
     await drag(cv(), P(4800, 1), P(4800, 2, 30));
     await tick(30); expect(server.commands.length).toBe(n);
   });
+  test('shift+click selects several clips; they move, mute and delete together', async () => {
+    await drag(cv(), P(4800, 1), P(4800, 1), { steps: 0 });
+    await drag(cv(), P(9000, 2), P(9000, 2), { steps: 0, shiftKey: true });
+    expect([...A.selClips()]).toEqual(['bass/a', 'vox/take']);
+    expect(get().sel.clip).toBe('vox/take');
+    // shift+click again takes a clip out; beside the clips it changes nothing
+    await drag(cv(), P(16000, 1), P(16000, 1), { steps: 0, shiftKey: true });
+    await drag(cv(), P(16000, 1), P(16000, 1), { steps: 0, shiftKey: true });
+    await drag(cv(), P(30000, 1), P(30000, 1), { steps: 0, shiftKey: true });
+    expect([...A.selClips()]).toEqual(['bass/a', 'vox/take']);
+    // dragging one moves both, as one request, and neither changes track
+    const n = server.commands.length;
+    await drag(cv(), P(4800, 1), P(4800 + 3840, 0));
+    await until(() => server.commands.length === n + 2);
+    expect(server.commands.slice(n)).toEqual([{ cmd: 'set_clip', clip: 'bass/a', start: 8 }, { cmd: 'set_clip', clip: 'vox/take', start: 12 }]);
+    // the selection cannot be dragged before the start of the song
+    await drag(cv(), P(9000, 2), P(-9000, 2));
+    await until(() => server.commands.length === n + 4);
+    expect(server.commands.slice(n + 2).map((c) => c.start)).toEqual([4, 0]);
+    A.toggleClipMute(); await until(() => server.commands.length === n + 6);
+    expect(server.commands.slice(n + 4)).toEqual([{ cmd: 'set_clip', clip: 'bass/a', muted: true }, { cmd: 'set_clip', clip: 'vox/take', muted: true }]);
+    A.removeSelectedClip(); await until(() => server.commands.length === n + 8);
+    expect(server.commands.slice(n + 6).map((c) => c.cmd)).toEqual(['remove_clip', 'remove_clip']);
+    // a plain click on one of them leaves that one selected; shift+click on it then deselects
+    await drag(cv(), P(4800, 1), P(4800, 1), { steps: 0 });
+    expect([...A.selClips()]).toEqual(['bass/a']);
+    await drag(cv(), P(4800, 1), P(4800, 1), { steps: 0, shiftKey: true });
+    expect(get().sel.clip).toBeNull(); expect(A.selClips().size).toBe(0);
+  });
+  test('Ctrl or Cmd while dragging leaves the grid', async () => {
+    await drag(cv(), P(4800, 1), P(4800 + 1000, 1), { ctrlKey: true });
+    await until(() => server.lastCommand()?.cmd === 'set_clip');
+    const start = server.lastCommand().start * 960;
+    expect(Math.abs(start - 4840)).toBeLessThan(60); expect(Math.round(start) % 240).not.toBe(0); expect(Math.round(start) % 5).toBe(0);
+    const end = 3840 * 3;
+    await drag(cv(), at(cv(), px(end) - 3, RULER + ROW + 30), at(cv(), px(end + 1000) - 3, RULER + ROW + 30), { metaKey: true });
+    await until(() => server.lastCommand()?.length);
+    expect(Math.round(server.lastCommand().length * 960) % 240).not.toBe(0);
+  });
+  test('Cmd+wheel slides the audio inside a selected audio clip', async () => {
+    const z = get().view.ppb;
+    // not selected: Cmd+wheel zooms, as anywhere else
+    wheel(cv(), P(9000, 2), { metaKey: true, deltaY: -100 }); expect(get().view.ppb).toBeGreaterThan(z);
+    set({ view: { ppb: z, scrollX: 0, free: false } });
+    await drag(cv(), P(9000, 2), P(9000, 2), { steps: 0 });
+    const n = server.commands.length;
+    for (let i = 0; i < 3; i++) wheel(cv(), P(9000, 2), { metaKey: true, deltaY: 100 });
+    wheel(cv(), P(9000, 2), { metaKey: true, deltaY: 2, deltaMode: 1 });
+    expect(get().view.ppb).toBe(z);
+    await until(() => server.commands.length > n);
+    expect(server.commands.slice(n)).toEqual([{ cmd: 'set_clip', clip: 'vox/take', offset: 0.5183 }]);
+    // it stops at the start of the file, and a wheel that changes nothing sends nothing
+    wheel(cv(), P(9000, 2), { metaKey: true, deltaY: -1e6 });
+    await until(() => server.lastCommand()?.offset === 0);
+  });
+  test('a fine cut: Ctrl+click the ruler, then split off the grid', async () => {
+    await drag(cv(), P(4800, 1), P(4800, 1), { steps: 0 });
+    live.fine = true;
+    await drag(cv(), ruler(5003), ruler(5003), { steps: 0, ctrlKey: true });
+    await until(() => lastTransport()?.action === 'seek');
+    const pos = lastTransport()!.position * 960;
+    expect(Math.round(pos) % 240).not.toBe(0);
+    A.splitClip();
+    await until(() => server.lastCommand()?.cmd === 'split_clip');
+    expect(server.lastCommand().at * 960).toBeCloseTo(pos, 3);
+    live.fine = false;
+    A.splitClip();
+    await until(() => server.commands.filter((c) => c.cmd === 'split_clip').length === 2);
+    expect(Math.round(server.lastCommand().at * 960) % 240).toBe(0);
+  });
   test('the right edge resizes, the left edge trims', async () => {
     const end = 3840 * 3;
     await drag(cv(), at(cv(), px(end) - 3, RULER + ROW + 30), at(cv(), px(end + 3840) - 3, RULER + ROW + 30));

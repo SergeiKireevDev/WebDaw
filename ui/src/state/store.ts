@@ -97,6 +97,10 @@ export const live = {
   roll: { ppb: 90, rowH: 15, grid: 240, lastLen: 240, notes: null, drag: null, sel: new Set<string>(), selClip: null, hover: null, centered: null } as RollLive,
   /** Shift as seen by the keyboard; some embedded views drop the modifier flags on mouse events. */
   shift: false,
+  /** Cmd or Ctrl is down: clip gestures leave the grid for fine steps. */
+  fine: false,
+  /** Every selected clip. `sel.clip` is the one the editors show; read this through selClips(). */
+  clips: new Set<string>(),
 };
 
 export const nkey = (n: Note) => `${n.pitch}:${n.start}:${n.length}`;

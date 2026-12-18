@@ -95,6 +95,7 @@ export function closeProject() {
   resetMeters();
   live.transport = { tick: 0, at: 0 };
   live.peaks = {};
+  live.clips.clear();
   Object.assign(live.roll, { notes: null, drag: null, sel: new Set(), selClip: null, hover: null, centered: null });
   set({ pid: null, info: null, members: [], project: null, comments: [], sel: { track: null, clip: null }, playing: false, loop: null, canUndo: false, canRedo: false, clipboard: null, composing: null, libraryOpen: false, sharing: null });
   document.title = 'Web DAW';

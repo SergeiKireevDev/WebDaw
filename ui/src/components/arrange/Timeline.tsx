@@ -1,7 +1,8 @@
 // The arrangement: a ruler and one lane per track, drawn on a canvas.
 // Mouse: ruler click places the playhead, drag loops, double-click clears; drag a clip to move it
 // (to another track of the same kind too), its right edge to resize, its left edge to trim; double-
-// click a lane to add a clip. Touch: tap selects, drag a selected clip to edit it, drag anywhere
+// click a lane to add a clip. Shift+click selects several clips, which then move together; Cmd or
+// Ctrl while dragging leaves the grid; Cmd+wheel slides the audio inside a selected audio clip. Touch: tap selects, drag a selected clip to edit it, drag anywhere
 // else to scroll, pinch to zoom, double-tap as double-click, long press for the menu.
 import { useEffect, useRef } from 'react';
 import type { Clip, Track } from '../../lib/types';
@@ -9,24 +10,29 @@ import { C, MONO, PPQ, meter, posText, sizeCanvas } from '../../lib/util';
 import { tone, withAlpha } from '../../lib/palette';
 import { rel, useRedraw } from '../../lib/canvas';
 import { longPressed, useCtx, type MenuSpec } from '../../lib/menu';
-import { get, onFrame, set, useDaw } from '../../state/store';
+import { get, live, onFrame, set, useDaw } from '../../state/store';
 import {
   addClipAt, clearLoop, cmd, copyClip, duplicateClip, findClip, nowTick, pasteClip, pasteKind, peaksFor, registerArrangeWidth,
-  rulerRelease, scrollTimeline, seek, selectClip, selectTrack, setTab, snapTick, splitClip, T, toggleClipMute, tx, wheelTime, xt, zoomTimeline,
+  rulerRelease, scrollTimeline, seek, selClips, selectClip, selectOnlyClip, selectTrack, setTab, snapTick, splitClip, T, toggleClipMute, toggleClipSelected, tx, wheelTime, xt, zoomTimeline,
 } from '../../state/actions';
 
 export const ROW = 56, RULER = 24;
 
-type ClipDrag = { kind: 'clip'; clip: string; mode: 'move' | 'resize' | 'trim'; x0: number; y0: number; orig: Clip; start: number; length: number; row: number; row0: number; moved: boolean; audio: boolean; pointer: number };
+type ClipDrag = { kind: 'clip'; clip: string; mode: 'move' | 'resize' | 'trim'; x0: number; y0: number; orig: Clip; start: number; length: number; row: number; row0: number; moved: boolean; audio: boolean; pointer: number; group: Clip[] };
 type RulerDrag = { kind: 'ruler'; t0: number; t1: number; x0: number; moved: boolean; pointer: number };
 type PanDrag = { kind: 'pan'; x0: number; y0: number; scroll0: number; top0: number; moved: boolean; pointer: number; hit: Hit };
 type Drag = ClipDrag | RulerDrag | PanDrag | null;
+/** Audio being slid inside its clip by the wheel: drawn at `offset` until the command is sent. */
+type Slip = { clip: string; offset: number; timer: number; sent: boolean };
+// While dragging a clip: Cmd or Ctrl leaves the grid for 5-tick steps (as in the piano roll), Alt snaps to 1/16.
+const dragSnap = (e: PointerEvent) => (e.metaKey || e.ctrlKey || live.fine ? 'free' as const : e.altKey);
 type Hit = { row: number; t: Track | null; clip: Clip | null; edge: boolean; head: boolean };
 
 export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElement | null> }) {
   const wrap = useRef<HTMLDivElement>(null);
   const cv = useRef<HTMLCanvasElement>(null);
   const drag = useRef<Drag>(null);
+  const slip = useRef<Slip | null>(null);
   const tracksLen = useDaw((s) => s.project!.tracks.length);
 
   useEffect(() => { registerArrangeWidth(() => wrap.current?.clientWidth || 800); }, []);
@@ -79,18 +85,19 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
       if (major) { g.fillStyle = C.dim; g.fillText(String(b + 1), x + 5, RULER / 2 - 1); }
     }
     // clips
-    const ch = ROW - 9, band = 15;
+    const ch = ROW - 9, band = 15, picked = selClips();
     p.tracks.forEach((t, i) => {
       for (const clip of t.clips) {
         let start = clip.start, length = clip.length, row = i;
         const cd = d?.kind === 'clip' && d.clip === clip.id && d.moved ? d : null;
         if (cd) { start = cd.start; length = cd.length; row = cd.row; }
+        else if (d?.kind === 'clip' && d.moved && d.group.includes(clip)) start += d.start - d.orig.start; // the rest of a selection follows the dragged clip
         // while the left edge is dragged the content stays put: it sits `shift` ticks before the new start
         const shift = cd && cd.mode === 'trim' ? start - clip.start : 0;
         const x0 = Math.round(tx(start)) + 0.5, x1 = Math.round(tx(start + length)) - 0.5;
         if (x1 < 0 || x0 > w) continue;
         const cw = Math.max(2, x1 - x0), cy = RULER + row * ROW + 4, col = t.color || C.clipFallback;
-        const selected = clip.id === s.sel.clip;
+        const selected = picked.has(clip.id);
         g.globalAlpha = t.mute || clip.muted ? 0.38 : 1;
         g.save(); g.beginPath(); g.roundRect(x0, cy, cw, ch, 4); g.clip();
         g.fillStyle = withAlpha(col, selected ? C.clipBodySel : C.clipBody); g.fillRect(x0, cy, cw, ch);
@@ -121,7 +128,7 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
             const half = inner / 2, mid = top + half, gain = Math.pow(10, (a.gain_db || 0) / 20);
             const per = pk.peaks.length / pk.seconds;
             for (let px = Math.max(0, Math.floor(x0)); px < Math.min(w, x1); px++) {
-              const s0 = (a.offset || 0) + (px - x0 + shift / PPQ * ppb) * secPerPx;
+              const s0 = (slip.current?.clip === clip.id ? slip.current.offset : a.offset || 0) + (px - x0 + shift / PPQ * ppb) * secPerPx;
               if (s0 >= pk.seconds) break;
               const b0 = Math.max(0, Math.floor(s0 * per)), b1 = Math.max(b0 + 1, Math.ceil((s0 + secPerPx) * per));
               let v = 0; for (let b = b0; b < b1 && b < pk.peaks.length; b++) v = Math.max(v, pk.peaks[b]);
@@ -174,7 +181,10 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
 
     const startClipDrag = (hit: Hit, x: number, y: number, pointer: number) => {
       const clip = hit.clip!;
-      drag.current = { kind: 'clip', clip: clip.id, mode: hit.edge ? 'resize' : hit.head ? 'trim' : 'move', x0: x, y0: y, orig: clip, start: clip.start, length: clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!clip.audio, pointer };
+      const mode = hit.edge ? 'resize' : hit.head ? 'trim' : 'move';
+      // moving one of several selected clips moves them all; the edges still work on one clip
+      const group = mode === 'move' ? [...selClips()].filter((id) => id !== clip.id).map((id) => findClip(id)[1]).filter((q): q is Clip => !!q) : [];
+      drag.current = { kind: 'clip', clip: clip.id, mode, x0: x, y0: y, orig: clip, start: clip.start, length: clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!clip.audio, pointer, group };
     };
     const select = (hit: Hit) => {
       if (hit.t) selectTrack(hit.t.id);
@@ -202,6 +212,12 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
         // a finger edits only the clip that is already selected; anywhere else it scrolls
         if (hit.clip && hit.clip.id === get().sel.clip) startClipDrag(hit, x, y, e.pointerId);
         else drag.current = { kind: 'pan', x0: e.clientX, y0: e.clientY, scroll0: get().view.scrollX, top0: scroller.current?.scrollTop || 0, moved: false, pointer: e.pointerId, hit };
+        return;
+      }
+      if (e.shiftKey || live.shift) {
+        // Shift+click adds a clip to the selection, or takes it out again; beside the clips it changes nothing
+        if (hit.t) selectTrack(hit.t.id);
+        if (hit.clip) toggleClipSelected(hit.clip.id);
         return;
       }
       select(hit);
@@ -238,17 +254,18 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
       if (Math.abs(x - d.x0) > 3 || Math.abs(y - d.y0) > 12) d.moved = true;
       if (!d.moved) return;
       if (d.mode === 'move') {
-        d.start = snapTick(d.orig.start + dt, e.altKey);
+        // the grabbed clip snaps; the rest of the selection keeps its distance from it and stays on its tracks
+        d.start = Math.max(snapTick(d.orig.start + dt, dragSnap(e)), d.orig.start - Math.min(d.orig.start, ...d.group.map((q) => q.start)));
         const row = Math.max(0, Math.min(p.tracks.length - 1, Math.floor((y - RULER) / ROW)));
-        d.row = p.tracks[row].kind === (d.audio ? 'audio' : 'instrument') ? row : d.row0;
+        d.row = !d.group.length && p.tracks[row].kind === (d.audio ? 'audio' : 'instrument') ? row : d.row0;
       } else if (d.mode === 'trim') {
         // the left edge moves, the content and the end stay; an audio clip cannot start before its file
         const a = d.orig.audio, end = d.orig.start + d.orig.length;
         const room = a ? Math.floor((a.offset || 0) * p.tempo / 60 * PPQ * (a.stretch || 1) / Math.pow(2, (a.transpose || 0) / 12)) : Infinity;
-        d.start = Math.max(d.orig.start - room, Math.min(end - PPQ / 4, snapTick(d.orig.start + dt, e.altKey)));
+        d.start = Math.max(d.orig.start - room, Math.min(end - PPQ / 4, snapTick(d.orig.start + dt, dragSnap(e))));
         d.length = end - d.start;
       } else {
-        d.length = Math.max(PPQ / 4, snapTick(d.orig.start + d.orig.length + dt, e.altKey) - d.orig.start);
+        d.length = Math.max(PPQ / 4, snapTick(d.orig.start + d.orig.length + dt, dragSnap(e)) - d.orig.start);
       }
       draw();
     };
@@ -281,9 +298,16 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
           if (now - lastTap.at < 350 && Math.hypot(x - lastTap.x, y - lastTap.y) < 24) { lastTap.at = 0; dblAt(x, y); return; }
           lastTap = { at: now, x, y };
         }
+        // a plain click on one of several selected clips leaves that one selected
+        if (d.group.length) selectOnlyClip(d.clip);
         draw(); return;
       }
       const p = get().project!;
+      if (d.mode === 'move' && d.group.length) {
+        const dt = d.start - d.orig.start;
+        if (dt) cmd(...[d.orig, ...d.group].map((q) => ({ cmd: 'set_clip', clip: q.id, start: (q.start + dt) / PPQ }))); else draw();
+        return;
+      }
       if (d.mode === 'trim') { if (d.start !== d.orig.start) cmd({ cmd: 'trim_clip', clip: d.clip, start: d.start / PPQ }); else draw(); return; }
       const c2: Record<string, unknown> = { cmd: 'set_clip', clip: d.clip };
       if (d.mode === 'move') { if (d.start !== d.orig.start) c2.start = d.start / PPQ; if (d.row !== d.row0) c2.track = p.tracks[d.row].id; }
@@ -294,7 +318,27 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
 
     // a finger's double tap is handled in `up`; the browser's own dblclick after it would add a second clip
     const dbl = (e: MouseEvent) => { if (lastPointer === 'touch') return; const { x, y } = rel(e, c); dblAt(x, y); };
-    const wheel = (e: WheelEvent) => { const { x, y } = rel(e, c); wheelTime(e, x, y < RULER); };
+    // Cmd+wheel over a selected audio clip slides the audio inside the clip (its file offset), about
+    // 5 ms a wheel notch and less on a trackpad. The clip stays put. Sent once the wheel rests.
+    const slipWheel = (e: WheelEvent, x: number, y: number) => {
+      const clip = y >= RULER ? hitAt(x, y, false).clip : null;
+      if (!clip?.audio || !selClips().has(clip.id)) return false;
+      e.preventDefault();
+      let s = slip.current;
+      if (!s || s.clip !== clip.id || s.sent) s = slip.current = { clip: clip.id, offset: s?.clip === clip.id ? s.offset : clip.audio.offset || 0, timer: 0, sent: false };
+      const cur = s, px = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+      const pk = live.peaks[clip.audio.path], secs = pk && pk !== 'loading' ? pk.seconds : 0;
+      cur.offset = Math.round(Math.max(0, Math.min(secs > 0.01 ? secs - 0.01 : 36000, cur.offset + px / 100 * 0.005)) * 1e4) / 1e4;
+      clearTimeout(cur.timer);
+      cur.timer = window.setTimeout(async () => {
+        cur.sent = true;
+        if (cur.offset !== (clip.audio!.offset || 0)) await cmd({ cmd: 'set_clip', clip: cur.clip, offset: cur.offset });
+        if (slip.current === cur) { slip.current = null; draw(); }
+      }, 300);
+      draw();
+      return true;
+    };
+    const wheel = (e: WheelEvent) => { const { x, y } = rel(e, c); if (e.metaKey && !e.ctrlKey && slipWheel(e, x, y)) return; wheelTime(e, x, y < RULER); };
     c.addEventListener('pointerdown', down);
     c.addEventListener('pointermove', move);
     c.addEventListener('pointerup', up);
@@ -334,7 +378,7 @@ export function Timeline({ scroller }: { scroller: React.RefObject<HTMLDivElemen
         { label: 'Copy', hint: 'Ctrl+C', run: () => copyClip() },
         paste,
         { label: 'Duplicate', hint: 'Ctrl+D', run: duplicateClip }, null,
-        { label: 'Split at playhead', hint: 'S', run: splitClip },
+        { label: 'Split at playhead', hint: 'S', run: () => splitClip() },
         { label: cur?.muted ? 'Unmute' : 'Mute', hint: '0', run: toggleClipMute },
         { label: 'Delete', hint: 'Del', danger: true, run: () => cmd({ cmd: 'remove_clip', clip: cl.id }) },
       ],

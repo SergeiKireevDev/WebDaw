@@ -6,7 +6,7 @@ import { PPQ, beats, meter, pitchName, posText, songEnd, trackKind } from '../li
 import { askText, confirm, errMsg, toast } from '../lib/ui';
 import { pushMeters } from '../lib/meters';
 import { binary, client, ok } from '../api/client';
-import { emitProbe, emitReconnect, get, live, nkey, set } from './store';
+import { bumpRedraw, emitProbe, emitReconnect, get, live, nkey, set } from './store';
 
 // ---------------------------------------------------------------- lookups
 export const project = () => get().project;
@@ -264,14 +264,15 @@ export async function clearLoop() {
   try { await transportCall({ action: 'loop' }); set({ loop: null }); } catch (e) { toast(errMsg(e), 'err'); }
 }
 /** Snap a tick to the arrangement's grid: a beat when beats are wide enough on screen, else a bar. */
-export function snapTick(tick: number, fine = false) {
+/** Snap to the bar or beat in view; `fine` snaps to 1/16, and 'free' to 5 ticks (about 1/200 of a beat). */
+export function snapTick(tick: number, fine: boolean | 'free' = false) {
   const p = get().project!; const m = meter(p);
-  const grid = fine ? PPQ / 4 : (m.beat / PPQ * get().view.ppb >= 14 ? m.beat : m.bar);
+  const grid = fine === 'free' ? 5 : fine ? PPQ / 4 : (m.beat / PPQ * get().view.ppb >= 14 ? m.beat : m.bar);
   return Math.max(0, Math.round(tick / grid) * grid);
 }
 /** End of a drag on a ruler: a click places the playhead, a drag loops the span. */
 export async function rulerRelease(d: { t0: number; t1: number; moved: boolean }, fine: boolean) {
-  if (!d.moved) { await seek(snapTick(d.t0, true)); return; }
+  if (!d.moved) { await seek(snapTick(d.t0, live.fine ? 'free' : true)); return; } // Cmd or Ctrl+click: off the 1/16 grid, for a fine cut
   const p = get().project!; const m = meter(p);
   const grid = fine ? PPQ / 4 : (m.beat / PPQ * get().view.ppb >= 14 ? m.beat : m.bar);
   const a = snapTick(Math.min(d.t0, d.t1), fine); let b = snapTick(Math.max(d.t0, d.t1), fine);
@@ -307,6 +308,22 @@ export function wheelTime(e: WheelEvent, x: number, plainScrolls: boolean) {
 
 // --------------------------------------------------------- selection & tabs
 export function selectTrack(id: string) { if (get().sel.track !== id) set((s) => ({ sel: { ...s.sel, track: id } })); }
+/** Every selected clip id. `sel.clip` is set in many places: a clip that is not in the set yet
+ *  becomes the whole selection, so only Shift+click (toggleClipSelected) builds one of several. */
+export function selClips() {
+  const s = live.clips, id = get().sel.clip;
+  if (!id) s.clear(); else if (!s.has(id)) { s.clear(); s.add(id); }
+  for (const c of [...s]) if (!findClip(c)[1]) s.delete(c);
+  return s;
+}
+/** Shift+click: add a clip to the selection, or take it out again. */
+export function toggleClipSelected(id: string) {
+  const s = selClips();
+  if (s.has(id)) { s.delete(id); if (get().sel.clip === id) selectClip([...s].pop() || null); else bumpRedraw(); }
+  else { s.add(id); selectClip(id); }
+}
+/** Leave one clip selected, whatever was selected before. */
+export function selectOnlyClip(id: string) { live.clips.clear(); live.clips.add(id); selectClip(id); bumpRedraw(); }
 export function selectClip(id: string | null) {
   if (get().sel.clip === id) return;
   live.roll.notes = null;
@@ -349,14 +366,15 @@ export async function removeTrack(t: Track) {
 export const setTrack = (t: Track, fields: Record<string, unknown>) => cmd({ cmd: 'set_track', track: t.id, ...fields });
 
 // ------------------------------------------------------------------ clips
-export function splitClip() {
+/** Cut the selected clip at the playhead: on the nearest 1/16, or with Cmd or Ctrl held, in 5-tick steps. */
+export function splitClip(fine?: unknown) {
   const [, c] = findClip(get().sel.clip); if (!c) return;
-  const at = Math.round(nowTick() / (PPQ / 4)) * (PPQ / 4);
+  const grid = (typeof fine === 'boolean' ? fine : live.fine) ? 5 : PPQ / 4, at = Math.round(nowTick() / grid) * grid;
   if (at <= c.start || at >= c.start + c.length) { toast('Move the playhead inside the selected clip to split it there (tap or click the ruler).'); return; }
   cmd({ cmd: 'split_clip', clip: c.id, at: at / PPQ });
 }
-export function toggleClipMute() { const [, c] = findClip(get().sel.clip); if (c) cmd({ cmd: 'set_clip', clip: c.id, muted: !c.muted }); }
-export function removeSelectedClip() { const id = get().sel.clip; if (id) cmd({ cmd: 'remove_clip', clip: id }); }
+export function toggleClipMute() { const [, c] = findClip(get().sel.clip); if (c) cmd(...[...selClips()].map((id) => ({ cmd: 'set_clip', clip: id, muted: !c.muted }))); }
+export function removeSelectedClip() { const ids = [...selClips()]; if (ids.length) cmd(...ids.map((id) => ({ cmd: 'remove_clip', clip: id }))); }
 /** The clipboard holds a snapshot of the clip, so a cut clip can be pasted any number of times. */
 export function copyClip(cut = false) {
   const [t, c] = findClip(get().sel.clip); if (!t || !c) return;

@@ -4,8 +4,8 @@ import { modals } from '@mantine/modals';
 
 const SECTIONS: [string, [string, string][]][] = [
   ['Transport', [['Space', 'Play / pause'], ['Home', 'Back to the start'], ['R', 'Record'], ['Ruler', 'Click to place the playhead, drag to loop, double-click to clear']]],
-  ['Editing', [['Ctrl Z / Ctrl ⇧ Z', 'Undo / redo'], ['Ctrl C · X · V', 'Copy, cut, paste a clip'], ['Ctrl D', 'Duplicate a clip'], ['S · 0 · Del', 'Split, mute, delete a clip'], ['Ctrl K', 'All actions, or paste a JSON command']]],
-  ['Arrangement', [['Double-click', 'New clip on a lane; open a clip'], ['Drag', 'Move a clip; its edges resize and trim'], ['Ctrl + wheel', 'Zoom'], ['⇧ + wheel', 'Scroll']]],
+  ['Editing', [['Ctrl Z / Ctrl ⇧ Z', 'Undo / redo'], ['Ctrl C · X · V', 'Copy, cut, paste a clip'], ['Ctrl D', 'Duplicate a clip'], ['S · 0 · Del', 'Split, mute, delete a clip'], ['Ctrl S', 'Split off the grid, exactly at the playhead'], ['Ctrl K', 'All actions, or paste a JSON command']]],
+  ['Arrangement', [['Double-click', 'New clip on a lane; open a clip'], ['Drag', 'Move a clip; its edges resize and trim'], ['⇧ + click', 'Select several clips: move, mute, delete together'], ['Ctrl / ⌘ + drag', 'Fine steps, off the grid'], ['Ctrl / ⌘ + click', 'On the ruler: place the playhead off the grid'], ['⌘ + wheel', 'Slide the audio inside a selected audio clip'], ['Ctrl + wheel', 'Zoom'], ['⇧ + wheel', 'Scroll']]],
   ['Piano roll', [['Click', 'Add a note; drag to move, right edge to resize'], ['Right-click', 'Delete a note'], ['⇧ + drag', 'Select notes'], ['Wheel', 'Velocity'], ['Alt + drag', 'Off the grid']]],
   ['Controls', [['Drag', 'Knobs up and down, sends sideways'], ['⇧ + drag', 'Fine steps'], ['Double-click', 'Reset'], ['Right-click', 'Automate, type a value, comment']]],
   ['Touch', [['Tap', 'Select; add a note or point'], ['Drag', 'Move what is selected, else scroll'], ['Pinch', 'Zoom'], ['Double-tap', 'New clip, open a clip'], ['Press & hold', 'The menu']]],
