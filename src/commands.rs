@@ -437,7 +437,10 @@ fn parse_zones(v: &Value) -> R<Vec<Zone>> {
     let list = match v {
         Value::Null => return Ok(vec![]),
         Value::Array(a) => a,
-        Value::Object(o) if o.contains_key("folder") => return Err("a zones folder can only be resolved by a running server or `daw call`; pass an array of zones here".into()),
+        Value::Object(o) if o.contains_key("folder") => {
+            // the store resolves the folder; what it found wrong comes back here
+            return Err(o.get("__error").and_then(|e| e.as_str()).unwrap_or("a zones folder can only be resolved by a running server or `daw call`; pass an array of zones here").to_string());
+        }
         _ => return Err("\"zones\" must be an array of zones, {\"folder\":...}, or null".into()),
     };
     if list.len() > 512 {

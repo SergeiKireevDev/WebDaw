@@ -1,25 +1,37 @@
-use daw::app::App;
+use daw::auth::OAuthProvider;
 use daw::render::{render, RenderOpts};
 use daw::store::Store;
-use daw::{analyze, server, wav};
+use daw::{analyze, wav, web};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "daw - web DAW server
 
 USAGE:
-  daw serve  [--project DIR] [--port 7890] [--host 127.0.0.1] [--token T] [--web DIR] [--webhook URL]
-      Run the server: web UI, REST API, WebSocket and MCP endpoint (POST /mcp).
-      Comments made in the UI are posted as JSON to the webhook: --webhook, then $DAW_WEBHOOK,
-      then the project's .webhook file (written when the address is set from the UI).
-  daw mcp    [--url http://127.0.0.1:7890] [--token T] [--actor NAME]
+  daw serve  [--data DIR] [--port 7890] [--host 127.0.0.1] [--web ui/dist] [--public-url URL]
+             [--oauth-client-id ID] [--oauth-client-secret SECRET]
+             [--oauth-auth-url URL] [--oauth-token-url URL] [--oauth-userinfo-url URL]
+      Run the server: web UI, REST API (/openapi.json, /docs/api/), WebSockets and MCP.
+      People sign in with Google: the client id and secret come from the flags, else from
+      $GOOGLE_CLIENT_ID and $GOOGLE_CLIENT_SECRET. Register <public-url>/auth/google/callback as
+      an authorized redirect URI of that OAuth client. The --oauth-*-url flags replace Google's
+      endpoints (the auth URL is opened by the browser; the token and userinfo URLs are called by
+      this server), e.g. to use tools/fake-google for a demo.
+      DIR (default ./data) holds daw.sqlite (accounts and sharing), projects/<id>/ and samples/.
+      Each option can also come from the environment (handy in a container): $DAW_DATA,
+      $DAW_HOST, $DAW_PORT, $DAW_WEB, $DAW_PUBLIC_URL, $DAW_OAUTH_AUTH_URL, $DAW_OAUTH_TOKEN_URL,
+      $DAW_OAUTH_USERINFO_URL. A flag wins over its variable.
+  daw import PROJECT_DIR --owner EMAIL [--name NAME] [--data DIR]
+      Copy an existing project folder into the data directory, owned by EMAIL (a later sign-in
+      with that address gets it). Prints the new project's id.
+  daw mcp    --project ID --token T [--url http://127.0.0.1:7890] [--actor NAME]
       MCP over stdio, bridged to a running server (for agents that launch a local command).
-  daw call   TOOL [JSON_ARGS] [--url URL] [--token T] [--actor NAME] [--out FILE]
-      Call one tool on a running server and print the result. --out saves a returned image.
+  daw call   TOOL [JSON_ARGS] --project ID --token T [--url URL] [--actor NAME] [--out FILE]
+      Call one tool on a project of a running server and print the result. --out saves an image.
   daw render [--project DIR] [--out FILE] [--oversample 2] [--bits 24]
       Render a project folder to WAV without a server.
 
-The token defaults to $DAW_TOKEN, then the project's .token file (created on first serve).";
+The token is a project's agent token (its Agents tab); --token defaults to $DAW_TOKEN.";
 
 struct Args {
     pos: Vec<String>,
@@ -48,60 +60,23 @@ fn parse_args() -> Args {
     Args { pos, flags }
 }
 
-fn random_token() -> String {
-    let mut bytes = [0u8; 24];
-    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
-    if !ok {
-        // fallback: time and address entropy (still unpredictable enough for a local dev token)
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((t >> (i % 16 * 8)) as u8) ^ (i as u8).wrapping_mul(151) ^ (std::process::id() as u8);
-        }
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn flag_or_env(args: &Args, flag: &str, env: &str) -> Option<String> {
+    args.flags.get(flag).cloned().filter(|v| !v.trim().is_empty()).or_else(|| std::env::var(env).ok().filter(|v| !v.trim().is_empty()))
 }
 
-fn resolve_token(flag: Option<&String>, project: &Path, create: bool) -> String {
-    if let Some(t) = flag.filter(|t| !t.is_empty()) {
-        return t.clone();
-    }
-    if let Ok(t) = std::env::var("DAW_TOKEN") {
-        if !t.is_empty() {
-            return t;
-        }
-    }
-    let file = project.join(".token");
-    if let Ok(t) = std::fs::read_to_string(&file) {
-        if !t.trim().is_empty() {
-            return t.trim().to_string();
-        }
-    }
-    if create {
-        let t = random_token();
-        let _ = std::fs::write(&file, &t);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-        }
-        return t;
-    }
-    String::new()
+fn agent_token(args: &Args) -> anyhow::Result<String> {
+    flag_or_env(args, "token", "DAW_TOKEN").ok_or_else(|| anyhow::anyhow!("give the project's agent token with --token (or $DAW_TOKEN): it is in the project's Agents tab"))
 }
 
-fn resolve_webhook(flag: Option<&String>, project: &Path) -> anyhow::Result<Option<String>> {
-    let given = flag.cloned().filter(|u| !u.trim().is_empty()).or_else(|| std::env::var("DAW_WEBHOOK").ok().filter(|u| !u.trim().is_empty()));
-    match given {
-        Some(u) => daw::app::check_webhook(&u).map_err(|e| anyhow::anyhow!(e)),
-        // a file that no longer holds an address is ignored rather than fatal: the UI can set a new one
-        None => Ok(std::fs::read_to_string(project.join(".webhook")).ok().and_then(|u| daw::app::check_webhook(&u).ok().flatten())),
-    }
+fn project_id(args: &Args) -> anyhow::Result<String> {
+    args.flags.get("project").cloned().filter(|p| !p.trim().is_empty()).ok_or_else(|| anyhow::anyhow!("give the project's id with --project (it is in the project's address: /p/<id>)"))
 }
 
 fn main() {
     let args = parse_args();
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     let project = PathBuf::from(args.flags.get("project").cloned().unwrap_or_else(|| "projects/default".into()));
+    let data = PathBuf::from(flag_or_env(&args, "data", "DAW_DATA").unwrap_or_else(|| "data".into()));
     // plugin child processes: these load plugin code so the server never has to
     if matches!(cmd, "plugin-scan" | "plugin-host" | "plugin-presets" | "plugin-preset") {
         let result = match (cmd, &args.pos[1..]) {
@@ -117,17 +92,20 @@ fn main() {
         }
         return;
     }
-    daw::clap_host::add_search_dirs(vec![project.join("plugins")]);
-    std::env::set_var("DAW_CLAP_DIRS", project.join("plugins"));
+    // plugins shared by every project of this server
+    let plugins = if cmd == "render" { project.join("plugins") } else { data.join("plugins") };
+    daw::clap_host::add_search_dirs(vec![plugins.clone()]);
+    std::env::set_var("DAW_CLAP_DIRS", plugins);
     if std::env::var("DAW_CLAP_INPROCESS").map(|v| v != "1").unwrap_or(true) {
         if let Ok(exe) = std::env::current_exe() {
             daw::clap_host::use_sandbox(exe);
         }
     }
     let result = match cmd {
-        "serve" => serve(&args, &project),
-        "mcp" => mcp_stdio(&args, &project),
-        "call" => call(&args, &project),
+        "serve" => serve(&args, &data),
+        "import" => import(&args, &data),
+        "mcp" => mcp_stdio(&args),
+        "call" => call(&args),
         "render" => render_cli(&args, &project),
         _ => {
             println!("{USAGE}");
@@ -140,28 +118,64 @@ fn main() {
     }
 }
 
-fn serve(args: &Args, project: &Path) -> anyhow::Result<()> {
-    let store = Store::open(project)?;
-    let token = resolve_token(args.flags.get("token"), project, true);
-    let host = args.flags.get("host").cloned().unwrap_or_else(|| "127.0.0.1".into());
-    let port: u16 = args.flags.get("port").and_then(|p| p.parse().ok()).unwrap_or(7890);
-    let web = PathBuf::from(args.flags.get("web").cloned().unwrap_or_else(|| "web".into()));
-    let webhook = resolve_webhook(args.flags.get("webhook"), project)?;
+fn serve(args: &Args, data: &Path) -> anyhow::Result<()> {
+    let host = flag_or_env(args, "host", "DAW_HOST").unwrap_or_else(|| "127.0.0.1".into());
+    let port = match flag_or_env(args, "port", "DAW_PORT") {
+        Some(p) => p.trim().parse::<u16>().map_err(|_| anyhow::anyhow!("the port must be a number from 1 to 65535, not \"{p}\""))?,
+        None => 7890,
+    };
+    let web = PathBuf::from(flag_or_env(args, "web", "DAW_WEB").unwrap_or_else(|| "ui/dist".into()));
+    // a server listening on every address is reached locally through the loopback one
+    let local = if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host.as_str() };
+    let local_url = if local.contains(':') { format!("http://[{local}]:{port}") } else { format!("http://{local}:{port}") };
+    let public_url = flag_or_env(args, "public-url", "DAW_PUBLIC_URL").unwrap_or(local_url).trim_end_matches('/').to_string();
+    let oauth = match (flag_or_env(args, "oauth-client-id", "GOOGLE_CLIENT_ID"), flag_or_env(args, "oauth-client-secret", "GOOGLE_CLIENT_SECRET")) {
+        (Some(id), Some(secret)) => {
+            let mut p = OAuthProvider::google(&id, &secret);
+            for (flag, env, field) in [("oauth-auth-url", "DAW_OAUTH_AUTH_URL", &mut p.auth_url), ("oauth-token-url", "DAW_OAUTH_TOKEN_URL", &mut p.token_url), ("oauth-userinfo-url", "DAW_OAUTH_USERINFO_URL", &mut p.userinfo_url)] {
+                if let Some(v) = flag_or_env(args, flag, env) {
+                    *field = v.trim().to_string();
+                }
+            }
+            Some(p)
+        }
+        _ => None,
+    };
+    let signing_in = oauth.as_ref().map(|p| p.auth_url.clone());
+    let server = web::Server::open(web::Config { data: data.to_path_buf(), web, public_url: public_url.clone(), oauth })?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let app = App::new(store, web, token.clone());
-        *app.webhook.lock().unwrap() = webhook;
-        // a server listening on every address is reached locally through the loopback one
-        let local = if host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host.as_str() };
-        *app.local_url.lock().unwrap() = if local.contains(':') { format!("http://[{local}]:{port}") } else { format!("http://{local}:{port}") };
+        server.spawn_closer();
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.map_err(|e| anyhow::anyhow!("cannot listen on {host}:{port}: {e}"))?;
-        println!("Web DAW serving project {}", project.display());
-        println!("  UI:   http://{host}:{port}/?token={token}");
-        println!("  MCP:  http://{host}:{port}/mcp   (Authorization: Bearer {token})");
-        println!("  Docs: http://{host}:{port}/llms.txt");
-        axum::serve(listener, server::router(app)).await?;
+        println!("Web DAW serving {} on {host}:{port}", data.display());
+        println!("  App:  {public_url}/");
+        println!("  API:  {public_url}/docs/api/   (spec: {public_url}/openapi.json)");
+        match signing_in {
+            Some(url) => println!("  Sign-in: {url} (redirect URI {public_url}/auth/google/callback)"),
+            None => println!("  Sign-in is off: set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (or --oauth-client-id/--oauth-client-secret)"),
+        }
+        // Ctrl-C or SIGTERM (systemd, docker stop) finish the requests in flight and exit cleanly
+        axum::serve(listener, web::router(server)).with_graceful_shutdown(shutdown_signal()).await?;
+        println!("stopped");
         Ok(())
     })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async { tokio::signal::ctrl_c().await.ok() };
+    #[cfg(unix)]
+    let term = async { tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()?.recv().await };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<Option<()>>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+fn import(args: &Args, data: &Path) -> anyhow::Result<()> {
+    let src = args.pos.get(1).ok_or_else(|| anyhow::anyhow!("usage: daw import PROJECT_DIR --owner EMAIL [--name NAME] [--data DIR]"))?;
+    let owner = args.flags.get("owner").ok_or_else(|| anyhow::anyhow!("give the owner's email with --owner"))?;
+    let id = web::import_project(data, Path::new(src), owner, args.flags.get("name").map(|s| s.as_str()))?;
+    println!("{id}");
+    Ok(())
 }
 
 fn base_url(args: &Args) -> String {
@@ -181,10 +195,10 @@ fn post(url: &str, token: &str, body: &str) -> anyhow::Result<(u16, String)> {
 }
 
 /// Bridge newline-delimited JSON-RPC on stdin/stdout to the server's /mcp endpoint.
-fn mcp_stdio(args: &Args, project: &Path) -> anyhow::Result<()> {
-    let token = resolve_token(args.flags.get("token"), project, false);
+fn mcp_stdio(args: &Args) -> anyhow::Result<()> {
+    let token = agent_token(args)?;
     let actor = args.flags.get("actor").cloned().unwrap_or_else(|| "agent".into());
-    let url = format!("{}/mcp?actor={}", base_url(args), actor);
+    let url = format!("{}/mcp/{}?actor={}", base_url(args), project_id(args)?, daw::auth::encode(&actor));
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -216,7 +230,7 @@ fn mcp_stdio(args: &Args, project: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn call(args: &Args, project: &Path) -> anyhow::Result<()> {
+fn call(args: &Args) -> anyhow::Result<()> {
     let tool = args.pos.get(1).ok_or_else(|| anyhow::anyhow!("usage: daw call TOOL [JSON_ARGS]"))?;
     let mut body: serde_json::Value = match args.pos.get(2) {
         Some(s) if s == "-" => {
@@ -230,8 +244,8 @@ fn call(args: &Args, project: &Path) -> anyhow::Result<()> {
     if let Some(a) = args.flags.get("actor") {
         body["actor"] = serde_json::json!(a);
     }
-    let token = resolve_token(args.flags.get("token"), project, false);
-    let (code, text) = post(&format!("{}/api/tool/{}", base_url(args), tool), &token, &body.to_string())?;
+    let token = agent_token(args)?;
+    let (code, text) = post(&format!("{}/api/projects/{}/tool/{}", base_url(args), project_id(args)?, tool), &token, &body.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"error": text}));
     if code != 200 {
         anyhow::bail!("{}", v.get("error").and_then(|e| e.as_str()).unwrap_or("request failed"));

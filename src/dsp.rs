@@ -434,6 +434,9 @@ impl DelayLine {
     pub fn len(&self) -> usize {
         self.buf.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
     #[inline]
     pub fn write(&mut self, x: f64) {
         self.buf[self.pos] = x;

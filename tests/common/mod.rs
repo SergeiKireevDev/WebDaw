@@ -16,8 +16,8 @@ pub fn project(cmds: Value) -> Project {
     p
 }
 
-pub fn opts(p: &Project) -> RenderOpts {
-    RenderOpts { from: 0, to: 3840, tail: 0.25, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false, ..RenderOpts::full(p) }
+pub fn opts() -> RenderOpts {
+    RenderOpts { from: 0, to: 3840, tail: 0.25, oversample: 1, sample_rate: None, tracks: vec![], dry_master: false }
 }
 
 pub fn peak(frames: &[[f64; 2]]) -> f64 {
@@ -74,8 +74,8 @@ pub fn host_checks() -> Value {
     let mut wet = project(base.clone());
     let res = apply_command(&mut wet, &json!({"cmd":"add_device","track":"lead","kind":"clap:dev.webdaw.test-gain","params":{"gain":1.0}})).unwrap();
     assert!(wet.track("lead").unwrap().effects[0].id.ends_with("test-gain"), "device id from the plugin name: {res:?}");
-    let a = render(&dry, Path::new("."), &opts(&dry));
-    let b = render(&wet, Path::new("."), &opts(&wet));
+    let a = render(&dry, Path::new("."), &opts());
+    let b = render(&wet, Path::new("."), &opts());
     assert_eq!(a.frames.len(), b.frames.len());
     assert!(peak(&a.frames) > 0.05);
     // unity gain: plugin on one track, the other track untouched; the mix must null against dry
@@ -87,8 +87,8 @@ pub fn host_checks() -> Value {
     apply_command(&mut solo_dry, &json!({"cmd":"remove_track","track":"other"})).unwrap();
     let mut solo_wet = solo_dry.clone();
     apply_command(&mut solo_wet, &json!({"cmd":"add_device","track":"lead","kind":"clap:dev.webdaw.test-gain","params":{"gain":0.5}})).unwrap();
-    let a = render(&solo_dry, Path::new("."), &opts(&solo_dry));
-    let b = render(&solo_wet, Path::new("."), &opts(&solo_wet));
+    let a = render(&solo_dry, Path::new("."), &opts());
+    let b = render(&solo_wet, Path::new("."), &opts());
     let diff = a.frames.iter().zip(&b.frames).fold(0.0f64, |m, (x, y)| m.max((x[0] * 0.5 - y[0]).abs()));
     assert!(diff < 1e-6, "gain 0.5 residual {diff}");
 
@@ -100,7 +100,7 @@ pub fn host_checks() -> Value {
             {"cmd":"set_device","device":"sine/test-sine","params":{"level":level}},
             {"cmd":"add_clip","track":"sine","start":"1.1.0","length":"1b","notes":"A4 1.1.0 1b"},
         ]));
-        render(&p, Path::new("."), &opts(&p))
+        render(&p, Path::new("."), &opts())
     };
     let r = sine(0.5);
     let sr = r.sample_rate as usize;
@@ -128,7 +128,7 @@ fn patch_checks(tmp: &Path) {
         {"cmd":"add_track","name":"Sine","instrument":SINE},
         {"cmd":"add_clip","track":"sine","start":"1.1.0","length":"1b","notes":"A4 1.1.0 1b"},
     ]));
-    let r = render(&fresh, Path::new("."), &opts(&fresh));
+    let r = render(&fresh, Path::new("."), &opts());
     assert!((peak(&r.frames) - 0.5).abs() < 1e-3, "a new plugin device should sound as the plugin starts: peak {}", peak(&r.frames));
 
     // discovery: only files with the declared extension, named by their path in the library
@@ -159,7 +159,7 @@ fn patch_checks(tmp: &Path) {
 
     // the octave shift exists only in the state: A4 one octave up is 880 Hz, at the patch's level
     let cycles = |p: &Project| {
-        let r = render(p, &dir, &opts(p));
+        let r = render(p, &dir, &opts());
         let sr = r.sample_rate as usize;
         let win = &r.frames[sr / 4..sr / 4 + sr];
         (win.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count(), peak(&r.frames))

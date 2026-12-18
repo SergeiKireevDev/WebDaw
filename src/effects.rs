@@ -1,5 +1,6 @@
 //! Built-in effects.
 
+use std::f64::consts::FRAC_1_SQRT_2;
 use crate::dsp::*;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -66,7 +67,7 @@ pub struct Eq {
 }
 
 /// Q of each second-order section of a Butterworth filter, for 12, 24, 36 and 48 dB/octave.
-pub const EQ_SLOPE_Q: [&[f64]; 4] = [&[0.7071], &[0.5412, 1.3066], &[0.5176, 0.7071, 1.9319], &[0.5098, 0.6013, 0.9, 2.5629]];
+pub const EQ_SLOPE_Q: [&[f64]; 4] = [&[FRAC_1_SQRT_2], &[0.5412, 1.3066], &[0.5176, FRAC_1_SQRT_2, 1.9319], &[0.5098, 0.6013, 0.9, 2.5629]];
 
 impl Eq {
     fn new(sr: f64) -> Eq {
@@ -314,6 +315,7 @@ impl Reverb {
         }
     }
 
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn update(&mut self) {
         let scale = 0.4 + self.size * 1.6;
         for i in 0..FDN {
@@ -355,6 +357,7 @@ impl Effect for Reverb {
         self.dirty = true;
     }
 
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn process(&mut self, buf: &mut [Frame], _ctx: &FxCtx) {
         if self.dirty {
             self.update();
@@ -634,6 +637,7 @@ impl Effect for Saturator {
         }
     }
 
+    #[allow(clippy::needless_range_loop)] // parallel per-channel / per-line arrays are indexed together
     fn process(&mut self, buf: &mut [Frame], _ctx: &FxCtx) {
         let pre = db_to_gain(self.drive);
         let post = db_to_gain(self.output) / pre.max(1.0).powf(0.6);
@@ -745,7 +749,7 @@ impl Effect for Limiter {
             self.avg_sum += m - self.avg_buf[self.avg_pos];
             self.avg_buf[self.avg_pos] = m;
             self.avg_pos = (self.avg_pos + 1) % self.avg_buf.len();
-            if self.n % 4096 == 0 {
+            if self.n.is_multiple_of(4096) {
                 self.avg_sum = self.avg_buf.iter().sum();
             }
             let g = (self.avg_sum / self.avg_buf.len() as f64).min(1.0);
