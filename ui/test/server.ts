@@ -201,6 +201,14 @@ export class FakeServer {
       this.project = { ...this.project, revision: this.project.revision + 1 };
       return json({ revision: this.project.revision });
     }
+    const revert = /^\/comments\/([^/]+)\/revert$/.exec(sub);
+    if (revert && method === 'POST') {
+      const c = this.comments.find((x) => x.id === revert[1]);
+      if (!c?.checkpoint) return err(404, 'this comment has no checkpoint');
+      c.reverted = { by: 'human', time: 1_800_000_300, revision: this.project.revision + 1 };
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json(c);
+    }
     switch (sub) {
       case '/mix-preview': {
         const frames = Math.round((body.to - body.from) * 24000);

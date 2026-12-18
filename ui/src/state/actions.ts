@@ -38,6 +38,7 @@ export const transportCall = async (body: TransportBody) => ok(client.POST('/api
 export const songPeaks = async (path: string) => ok(client.GET('/api/projects/{pid}/peaks', { params: { path: { pid: pid() }, query: { path } } }));
 export const getWebhook = async () => ok(client.GET('/api/projects/{pid}/webhook', inProject()));
 export const putWebhook = async (url: string) => ok(client.POST('/api/projects/{pid}/webhook', { ...inProject(), body: { url } }));
+export const revertToComment = async (cid: string) => ok(client.POST('/api/projects/{pid}/comments/{cid}/revert', { params: { path: { pid: pid(), cid } }, body: {} }));
 export const postComment = async (body: { text: string; target?: Record<string, unknown>; context?: Record<string, unknown>; source?: string }) => ok(client.POST('/api/projects/{pid}/comments', { ...inProject(), body }));
 export const getHistory = async () => ok(client.GET('/api/projects/{pid}/history', inProject()));
 /** Where a rendered file of this project can be downloaded or played. */
@@ -597,6 +598,15 @@ export function openComment(target: CommentTarget) {
 }
 export async function fetchComments() {
   try { set({ comments: (await ok(client.GET('/api/projects/{pid}/comments', inProject()))).comments as unknown as Comment[] }); } catch { /* shown elsewhere */ }
+}
+/** Put the song back to how it was when the comment was made, after asking. Undo takes it back. */
+export async function revertComment(c: Comment) {
+  const since = c.revision != null && get().project ? get().project!.revision - c.revision : 0;
+  const yes = await confirm('Revert to before this comment',
+    `The song goes back to how it was when this comment was made${since > 0 ? `: ${since} change${since > 1 ? 's' : ''} since then, by anyone, ${since > 1 ? 'are' : 'is'} taken back` : ''}. Undo (Ctrl+Z) brings ${since > 1 ? 'them' : 'it'} back.`, 'Revert', true);
+  if (!yes) return;
+  try { gotComment(await revertToComment(c.id) as unknown as Comment); await fetchProject(); toast('The song is back to how it was before the comment. Undo brings the changes back.'); }
+  catch (e) { toast(errMsg(e), 'err', 7000); }
 }
 export function gotComment(c: Comment) {
   set((s) => { const list = [...s.comments]; const i = list.findIndex((x) => x.id === c.id); if (i < 0) list.push(c); else list[i] = c; return { comments: list }; });
