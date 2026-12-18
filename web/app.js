@@ -12,7 +12,7 @@ const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 
 
 const S = {
   token: '', project: null, canUndo: false, canRedo: false, registry: null,
-  sel: { track: null, clip: null },
+  sel: { track: null, clip: null, clips: new Set() }, // `clip` is the one the editors show; `clips` holds every selected clip (see selClips)
   transport: { playing: false, tick: 0, at: 0, loop: null },
   view: { ppb: 22, scrollX: 0 },
   roll: { ppb: 90, rowH: 15, grid: 240, lastLen: 240, notes: null, drag: null, sel: new Set(), selClip: null },
@@ -37,6 +37,13 @@ const pitchName = (p) => NOTE_NAMES[p % 12] + (Math.floor(p / 12) - 1);
 const meter = () => { const [n, d] = S.project.time_sig; const beat = PPQ * 4 / d; return { beat, bar: beat * n }; };
 const posText = (tick) => { const m = meter(); const bar = Math.floor(tick / m.bar); const beat = Math.floor((tick - bar * m.bar) / m.beat); return `${bar + 1}.${beat + 1}`; };
 const track = (id) => S.project.tracks.find((t) => t.id === id);
+/** Every selected clip id. `S.sel.clip` is set directly all over this file: a clip that is not in
+ *  the set yet becomes the whole selection, so only Shift+click builds a selection of several. */
+function selClips() {
+  const s = S.sel.clips;
+  if (!S.sel.clip) s.clear(); else if (!s.has(S.sel.clip)) { s.clear(); s.add(S.sel.clip); }
+  return s;
+}
 const findClip = (id) => { for (const t of S.project.tracks) { const c = t.clips.find((c) => c.id === id); if (c) return [t, c]; } return [null, null]; };
 const songEnd = () => Math.max(S.project.length, ...S.project.tracks.flatMap((t) => t.clips.map((c) => c.start + c.length)));
 
@@ -72,7 +79,8 @@ async function fetchProject() {
       S.project = d.project; S.canUndo = d.can_undo; S.canRedo = d.can_redo;
       if (d.transport && !S.transport.at) { S.transport.playing = d.transport.playing; S.transport.tick = d.transport.tick; S.transport.loop = d.transport.loop_range; S.transport.at = performance.now(); }
       if (S.sel.track && !track(S.sel.track)) S.sel.track = null;
-      if (S.sel.clip && !findClip(S.sel.clip)[1]) S.sel.clip = null;
+      for (const id of [...S.sel.clips]) if (!findClip(id)[1]) S.sel.clips.delete(id);
+      if (S.sel.clip && !findClip(S.sel.clip)[1]) S.sel.clip = [...S.sel.clips][0] || null;
       if (!S.sel.track) S.sel.track = S.project.tracks[0]?.id || null;
       if (!S.roll.drag) S.roll.notes = null;
       renderAll();
@@ -511,7 +519,7 @@ function drawMeters() {
 }
 
 // ----------------------------------------------------------------- timeline
-const tl = { canvas: null, g: null, w: 0, h: 0, drag: null, hover: null };
+const tl = { canvas: null, g: null, w: 0, h: 0, drag: null, hover: null, slip: null };
 const tx = (tick) => tick / PPQ * S.view.ppb - S.view.scrollX;
 const xt = (x) => (x + S.view.scrollX) / S.view.ppb * PPQ;
 
@@ -561,6 +569,7 @@ function drawTimeline() {
       let start = clip.start, length = clip.length, row = i;
       const d = tl.drag;
       if (d && d.clip === clip.id && d.moved) { start = d.start; length = d.length; row = d.row; }
+      else if (d && d.moved && d.group?.includes(clip)) start += d.start - d.orig.start; // the rest of a selection follows the dragged clip
       // while the left edge is dragged the content stays where it is: it sits `shift` ticks before the new start
       const shift = d && d.clip === clip.id && d.moved && d.mode === 'trim' ? start - clip.start : 0;
       const x0 = tx(start), x1 = tx(start + length);
@@ -570,7 +579,7 @@ function drawTimeline() {
       g.globalAlpha = t.mute || clip.muted ? 0.4 : 1;
       g.fillStyle = col + '38'; g.fillRect(x0, cy, x1 - x0 - 1, ch);
       g.fillStyle = col; g.fillRect(x0, cy, x1 - x0 - 1, 3);
-      if (clip.id === S.sel.clip) { g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.strokeRect(x0 + 0.5, cy + 0.5, x1 - x0 - 2, ch - 1); g.lineWidth = 1; }
+      if (selClips().has(clip.id)) { g.strokeStyle = clip.id === S.sel.clip ? '#fff' : '#ffffffa0'; g.lineWidth = 1.5; g.strokeRect(x0 + 0.5, cy + 0.5, x1 - x0 - 2, ch - 1); g.lineWidth = 1; }
       g.save(); g.beginPath(); g.rect(x0, cy, x1 - x0 - 1, ch); g.clip();
       g.fillStyle = '#e6e4f5'; g.font = '11px system-ui'; g.fillText(clip.name + (clip.loop_length ? ' ⟲' : '') + (clip.muted ? ' (muted)' : ''), x0 + 5, cy + 11);
       if (clip.notes.length) {
@@ -595,7 +604,7 @@ function drawTimeline() {
           const half = (ch - 20) / 2, mid = cy + 16 + half, gain = Math.pow(10, (a.gain_db || 0) / 20);
           const per = pk.peaks.length / pk.seconds;
           for (let px = Math.max(0, Math.floor(x0)); px < Math.min(w, x1 - 1); px++) {
-            const s0 = (a.offset || 0) + (px - x0 + shift / PPQ * S.view.ppb) * secPerPx;
+            const s0 = (tl.slip?.clip === clip.id ? tl.slip.offset : a.offset || 0) + (px - x0 + shift / PPQ * S.view.ppb) * secPerPx;
             if (s0 >= pk.seconds) break;
             const b0 = Math.max(0, Math.floor(s0 * per)), b1 = Math.max(b0 + 1, Math.ceil((s0 + secPerPx) * per));
             let v = 0; for (let b = b0; b < b1 && b < pk.peaks.length; b++) v = Math.max(v, pk.peaks[b]);
@@ -654,8 +663,30 @@ function clipAt(x, y) {
 }
 function snapTick(tick, fine) {
   const m = meter();
-  const grid = fine ? PPQ / 4 : (m.beat / PPQ * S.view.ppb >= 14 ? m.beat : m.bar);
+  const grid = fine === 'free' ? 5 : fine ? PPQ / 4 : (m.beat / PPQ * S.view.ppb >= 14 ? m.beat : m.bar);
   return Math.max(0, Math.round(tick / grid) * grid);
+}
+// While dragging a clip: Cmd or Ctrl leaves the grid for 5-tick steps (as in the piano roll), Alt snaps to 1/16.
+const dragSnap = (e) => (e.metaKey || e.ctrlKey ? 'free' : e.altKey);
+/** Cmd+wheel over a selected audio clip slides the audio inside the clip (its file offset), about
+ *  5 ms a wheel notch and less on a trackpad. The clip itself stays put. Sent once the wheel rests. */
+function slipWheel(e, x, y) {
+  const clip = y >= RULER && clipAt(x, y).clip;
+  if (!clip?.audio || !selClips().has(clip.id)) return false;
+  e.preventDefault();
+  let s = tl.slip;
+  if (!s || s.clip !== clip.id || s.sent) s = tl.slip = { clip: clip.id, offset: s?.clip === clip.id ? s.offset : clip.audio.offset || 0, timer: 0, sent: false };
+  const px = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+  const secs = S.peaks[clip.audio.path]?.seconds;
+  s.offset = Math.round(Math.max(0, Math.min(secs > 0.01 ? secs - 0.01 : 36000, s.offset + px / 100 * 0.005)) * 1e4) / 1e4;
+  clearTimeout(s.timer);
+  s.timer = setTimeout(async () => {
+    s.sent = true;
+    if (s.offset !== (clip.audio.offset || 0)) await cmd({ cmd: 'set_clip', clip: s.clip, offset: s.offset });
+    if (tl.slip === s) { tl.slip = null; drawTimeline(); }
+  }, 300);
+  drawTimeline();
+  return true;
 }
 // Shared by the timeline ruler and the piano-roll ruler.
 async function setLoop(a, b) {
@@ -672,7 +703,7 @@ async function clearLoop() {
   drawTimeline(); drawRoll(false);
 }
 async function rulerRelease(d, fine) {
-  if (!d.moved) { await seek(snapTick(d.t0, true)); drawTimeline(); return; }
+  if (!d.moved) { await seek(snapTick(d.t0, held.fine ? 'free' : true)); drawTimeline(); return; } // Cmd or Ctrl+click: off the 1/16 grid, for a fine cut
   const m = meter(); const grid = fine ? PPQ / 4 : (m.beat / PPQ * S.view.ppb >= 14 ? m.beat : m.bar);
   let a = snapTick(Math.min(d.t0, d.t1), fine), b = snapTick(Math.max(d.t0, d.t1), fine);
   if (b - a < grid) b = a + grid;
@@ -700,9 +731,18 @@ function initTimeline() {
     if (y < RULER) { if (e.button !== 0) return; e.preventDefault(); tl.drag = { ruler: true, t0: Math.max(0, xt(x)), t1: Math.max(0, xt(x)), x0: x, moved: false }; return; }
     const hit = clipAt(x, y);
     if (hit.t) selectTrack(hit.t.id);
-    if (!hit.clip) { if (S.sel.clip) { S.sel.clip = null; drawTimeline(); drawRoll(true); } return; }
-    if (S.sel.clip !== hit.clip.id) { S.sel.clip = hit.clip.id; S.roll.notes = null; drawRoll(true); }
-    tl.drag = { clip: hit.clip.id, mode: hit.edge ? 'resize' : hit.head ? 'trim' : 'move', x0: x, y0: y, orig: hit.clip, start: hit.clip.start, length: hit.clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!hit.clip.audio };
+    if (!hit.clip) { if (S.sel.clip && !e.shiftKey) { S.sel.clip = null; drawTimeline(); drawRoll(true); } return; }
+    const picked = selClips(), id = hit.clip.id;
+    if (e.shiftKey && e.button === 0) {
+      // Shift+click adds a clip to the selection, or takes it out again
+      if (picked.has(id)) { picked.delete(id); if (S.sel.clip === id) S.sel.clip = [...picked].pop() || null; } else { picked.add(id); S.sel.clip = id; }
+      S.roll.notes = null; drawTimeline(); drawRoll(true); return;
+    }
+    if (S.sel.clip !== id) { S.sel.clip = id; S.roll.notes = null; drawRoll(true); }
+    const mode = hit.edge ? 'resize' : hit.head ? 'trim' : 'move';
+    // moving one of several selected clips moves them all; the edges still work on one clip
+    const group = mode === 'move' ? [...selClips()].filter((q) => q !== id).map((q) => findClip(q)[1]).filter(Boolean) : [];
+    tl.drag = { clip: id, mode, x0: x, y0: y, orig: hit.clip, start: hit.clip.start, length: hit.clip.length, row: hit.row, row0: hit.row, moved: false, audio: !!hit.clip.audio, group };
     drawTimeline();
   });
   window.addEventListener('mousemove', (e) => {
@@ -713,25 +753,33 @@ function initTimeline() {
     const dt = (x - d.x0) / S.view.ppb * PPQ;
     if (Math.abs(x - d.x0) > 3 || Math.abs(y - d.y0) > 12) d.moved = true;
     if (d.mode === 'move') {
-      d.start = snapTick(d.orig.start + dt, e.altKey);
+      // the grabbed clip snaps; the rest of the selection keeps its distance from it and stays on its tracks
+      d.start = Math.max(snapTick(d.orig.start + dt, dragSnap(e)), d.orig.start - Math.min(d.orig.start, ...d.group.map((q) => q.start)));
       const row = Math.max(0, Math.min(S.project.tracks.length - 1, Math.floor((y - RULER) / ROW)));
       const want = d.audio ? 'audio' : 'instrument';
-      d.row = S.project.tracks[row].kind === want ? row : d.row0;
+      d.row = !d.group.length && S.project.tracks[row].kind === want ? row : d.row0;
     } else if (d.mode === 'trim') {
       // the left edge moves, the content and the end stay; an audio clip cannot start before its file
       const a = d.orig.audio, end = d.orig.start + d.orig.length;
       const room = a ? Math.floor((a.offset || 0) * S.project.tempo / 60 * PPQ * (a.stretch || 1) / Math.pow(2, (a.transpose || 0) / 12)) : Infinity;
-      d.start = Math.max(d.orig.start - room, Math.min(end - PPQ / 4, snapTick(d.orig.start + dt, e.altKey)));
+      d.start = Math.max(d.orig.start - room, Math.min(end - PPQ / 4, snapTick(d.orig.start + dt, dragSnap(e))));
       d.length = end - d.start;
     } else {
-      d.length = Math.max(PPQ / 4, snapTick(d.orig.start + d.orig.length + dt, e.altKey) - d.orig.start);
+      d.length = Math.max(PPQ / 4, snapTick(d.orig.start + d.orig.length + dt, dragSnap(e)) - d.orig.start);
     }
     drawTimeline();
   });
   window.addEventListener('mouseup', (e) => {
     const d = tl.drag; tl.drag = null;
     if (d?.ruler) { rulerRelease(d, e.metaKey || e.altKey); return; }
-    if (!d || !d.moved) return;
+    if (!d) return;
+    // a plain click on one of several selected clips leaves that one selected
+    if (!d.moved) { if (d.group?.length) { S.sel.clips.clear(); selClips(); drawTimeline(); } return; }
+    if (d.mode === 'move' && d.group.length) {
+      const dt = d.start - d.orig.start;
+      if (dt) cmd(...[d.orig, ...d.group].map((q) => ({ cmd: 'set_clip', clip: q.id, start: (q.start + dt) / PPQ }))); else drawTimeline();
+      return;
+    }
     if (d.mode === 'trim') { if (d.start !== d.orig.start) cmd({ cmd: 'trim_clip', clip: d.clip, start: d.start / PPQ }).then(() => { S.roll.notes = null; drawRoll(true); }); else drawTimeline(); return; }
     const c2 = { cmd: 'set_clip', clip: d.clip };
     if (d.mode === 'move') { if (d.start !== d.orig.start) c2.start = d.start / PPQ; if (d.row !== d.row0) c2.track = S.project.tracks[d.row].id; }
@@ -769,12 +817,16 @@ function initTimeline() {
       { label: 'Copy', hint: 'Ctrl+C', run: () => copyClip() },
       paste,
       { label: 'Duplicate', hint: 'Ctrl+D', run: duplicateClip }, null,
-      { label: 'Split at playhead', hint: 'S', run: splitClip },
+      { label: 'Split at playhead', hint: 'S', run: () => splitClip() },
       { label: cl.muted ? 'Unmute' : 'Mute', hint: '0', run: toggleClipMute },
       { label: 'Delete', hint: 'Del', run: () => cmd({ cmd: 'remove_clip', clip: cl.id }) },
     ] };
   };
-  c.addEventListener('wheel', (e) => { const r = c.getBoundingClientRect(); wheelTime(e, e.clientX - r.left, e.clientY - r.top < RULER); }, { passive: false });
+  c.addEventListener('wheel', (e) => {
+    const r = c.getBoundingClientRect(); const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (e.metaKey && !e.ctrlKey && slipWheel(e, x, y)) return;
+    wheelTime(e, x, y < RULER);
+  }, { passive: false });
   // scrollbar under the arrangement: drag the thumb, or click beside it to move a screen at a time
   const bar = $('#hscroll'), thumb = $('#hthumb'); let grab = null;
   bar.addEventListener('pointerdown', (e) => {
@@ -849,13 +901,14 @@ function renderClipPanel() {
   };
   return true;
 }
-function splitClip() {
+/** Cut the selected clip at the playhead: on the nearest 1/16, or with Cmd or Ctrl held, in 5-tick steps. */
+function splitClip(fine = held.fine) {
   const [, c] = findClip(S.sel.clip || ''); if (!c) return;
-  const at = Math.round(nowTick() / (PPQ / 4)) * (PPQ / 4);
+  const grid = fine === true ? 5 : PPQ / 4, at = Math.round(nowTick() / grid) * grid;
   if (at <= c.start || at >= c.start + c.length) { toast('Move the playhead inside the selected clip to split it there (click the ruler).'); return; }
   cmd({ cmd: 'split_clip', clip: c.id, at: at / PPQ });
 }
-function toggleClipMute() { const [, c] = findClip(S.sel.clip || ''); if (c) cmd({ cmd: 'set_clip', clip: c.id, muted: !c.muted }); }
+function toggleClipMute() { const [, c] = findClip(S.sel.clip || ''); if (c) cmd(...[...selClips()].map((id) => ({ cmd: 'set_clip', clip: id, muted: !c.muted }))); }
 
 function drawRoll(recenter) {
   const c = $('#roll'), wrap = $('#roll-wrap');
@@ -959,9 +1012,9 @@ function commitNotes() {
 }
 // Shift as seen by the keyboard. Some embedded views deliver mouse events without their modifier
 // flags, so the piano roll trusts either source.
-const held = { shift: false };
-for (const type of ['keydown', 'keyup']) window.addEventListener(type, (e) => { held.shift = e.key === 'Shift' ? type === 'keydown' : e.shiftKey; }, true);
-window.addEventListener('blur', () => { held.shift = false; });
+const held = { shift: false, fine: false }; // fine: Cmd or Ctrl is down
+for (const type of ['keydown', 'keyup']) window.addEventListener(type, (e) => { held.shift = e.key === 'Shift' ? type === 'keydown' : e.shiftKey; held.fine = e.metaKey || e.ctrlKey; }, true);
+window.addEventListener('blur', () => { held.shift = false; held.fine = false; });
 function initRoll() {
   const c = $('#roll');
   const locate = (e) => {
@@ -1510,7 +1563,7 @@ function actions() {
     a.push({ name: 'Copy selected clip', hint: 'Ctrl+C', run: () => copyClip() }, { name: 'Cut selected clip', hint: 'Ctrl+X', run: () => copyClip(true) });
     a.push({ name: 'Duplicate selected clip', hint: 'Ctrl+D', run: duplicateClip }, { name: 'Delete selected clip', hint: 'Del', run: () => cmd({ cmd: 'remove_clip', clip: S.sel.clip }) });
     const [, c] = findClip(S.sel.clip);
-    if (c) a.push({ name: 'Split selected clip at playhead', hint: 'S', run: splitClip }, { name: c.muted ? 'Unmute selected clip' : 'Mute selected clip', hint: '0', run: toggleClipMute });
+    if (c) a.push({ name: 'Split selected clip at playhead', hint: 'S', run: () => splitClip() }, { name: c.muted ? 'Unmute selected clip' : 'Mute selected clip', hint: '0', run: toggleClipMute });
     if (c && !c.audio) a.push({ name: c.loop_length ? 'Stop looping selected clip' : 'Loop selected clip content (first bar)', run: () => cmd({ cmd: 'set_clip', clip: c.id, loop: c.loop_length ? null : '1b' }) },
       { name: 'Transpose selected clip +12', run: () => cmd({ cmd: 'edit_notes', clip: c.id, transpose: 12 }) }, { name: 'Transpose selected clip -12', run: () => cmd({ cmd: 'edit_notes', clip: c.id, transpose: -12 }) },
       { name: 'Quantize selected clip to 1/16', run: () => cmd({ cmd: 'edit_notes', clip: c.id, quantize: '1/16' }) });
@@ -1623,9 +1676,9 @@ async function boot() {
     else if (e.key === 'Escape' && S.roll.sel.size) { S.roll.sel.clear(); drawRoll(false); }
     else if ((e.key === 'Delete' || e.key === 'Backspace') && S.roll.sel.size && S.roll.notes?.some((n) => S.roll.sel.has(nkey(n)))) { e.preventDefault(); S.roll.notes = S.roll.notes.filter((n) => !S.roll.sel.has(nkey(n))); S.roll.sel.clear(); S.roll.hover = null; commitNotes(); drawRoll(false); }
     else if ((e.key === 'Delete' || e.key === 'Backspace') && S.roll.hover && S.roll.notes?.includes(S.roll.hover)) { e.preventDefault(); S.roll.notes.splice(S.roll.notes.indexOf(S.roll.hover), 1); S.roll.hover = null; commitNotes(); drawRoll(false); }
-    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel.clip) { e.preventDefault(); cmd({ cmd: 'remove_clip', clip: S.sel.clip }); }
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel.clip) { e.preventDefault(); cmd(...[...selClips()].map((id) => ({ cmd: 'remove_clip', clip: id }))); }
     else if (e.key === 'Home') { seek(0); S.view.scrollX = 0; S.view.free = false; drawTimeline(); }
-    else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey && S.sel.clip) splitClip();
+    else if (e.key.toLowerCase() === 's' && S.sel.clip) { e.preventDefault(); splitClip(e.metaKey || e.ctrlKey); }
     else if (e.key === '0' && S.sel.clip) toggleClipMute();
     else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) toggleRecord();
   });
