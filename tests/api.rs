@@ -572,6 +572,37 @@ fn song_endpoints() {
     let list = ada.get(&format!("{base}/comments")).json();
     assert_eq!(list["comments"][0]["reaction"]["reaction"], "cleared");
     assert!(list["comments"][0].get("key").is_none(), "the key is the receiver's alone");
+
+    // a reply is shown under the comment; a comment carries a checkpoint the song can go back to
+    let tracks = |c: &Client| c.get(&format!("{base}/state")).json()["project"]["tracks"].as_array().unwrap().len();
+    let before = tracks(&ada);
+    let r = ada.post(&format!("{base}/comments"), json!({"text": "add two pads, please"}));
+    let cid = r.json()["id"].as_str().unwrap().to_string();
+    let payload = received.lock().unwrap().last().unwrap().clone();
+    let (react_url, key) = (payload["reaction"]["url"].as_str().unwrap().to_string(), payload["reaction"]["key"].as_str().unwrap().to_string());
+    let keyed = |body: Value| send("POST", &react_url, None, &[], Some(body.to_string().as_bytes()), "application/json");
+    assert_eq!(ada.post(&format!("{base}/comments/{cid}/revert"), json!({})).status, 400, "nothing has changed yet");
+    assert_eq!(ada.post(&format!("{base}/commands"), json!({"commands": [{"cmd": "add_track", "name": "Pad 1"}, {"cmd": "add_track", "name": "Pad 2"}], "actor": "claude"})).status, 200);
+    assert_eq!(tracks(&ada), before + 2);
+    assert_eq!(keyed(json!({"reaction": "cleared", "key": key, "actor": "claude", "reply": "x".repeat(4001)})).status, 400);
+    let done = keyed(json!({"reaction": "cleared", "key": key, "actor": "claude", "reply": "  Added Pad 1 and Pad 2.  "}));
+    assert_eq!(done.json()["reply"], json!({"text": "Added Pad 1 and Pad 2.", "by": "claude", "time": done.json()["reply"]["time"]}));
+    let c = ada.get(&format!("{base}/comments")).json()["comments"].as_array().unwrap().iter().find(|c| c["id"] == cid.as_str()).unwrap().clone();
+    assert_eq!((c["checkpoint"].clone(), c["reply"]["text"].clone(), c["reverted"].clone()), (json!(true), json!("Added Pad 1 and Pad 2."), Value::Null));
+    let r = ada.post(&format!("{base}/comments/{cid}/revert"), json!({}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["reverted"]["by"], "Ada Lovelace");
+    assert_eq!(tracks(&ada), before, "back to the state the comment was made on");
+    let history = ada.get(&format!("{base}/history")).json();
+    assert!(history["history"].as_array().unwrap().last().unwrap()["label"].as_str().unwrap().starts_with("revert to before the comment"));
+    // the revert is one step: undo brings the agent's work back
+    assert_eq!(ada.post(&format!("{base}/undo"), json!({})).status, 200);
+    assert_eq!(tracks(&ada), before + 2);
+    assert_eq!(ada.post(&format!("{base}/comments/unknown/revert"), json!({})).status, 404);
+    // a comment from before checkpoints were kept cannot be reverted
+    let old = list["comments"][0]["id"].as_str().unwrap();
+    std::fs::remove_file(env.data.join("projects").join(&id).join(".checkpoints").join(format!("{old}.json"))).unwrap();
+    assert_eq!(ada.post(&format!("{base}/comments/{old}/revert"), json!({})).status, 404);
 }
 
 #[test]

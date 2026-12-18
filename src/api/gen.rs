@@ -116,6 +116,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { id: "listComments", method: "GET", path: "/api/projects/{pid}/comments", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "postComment", method: "POST", path: "/api/projects/{pid}/comments", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "react", method: "POST", path: "/api/projects/{pid}/comments/{cid}/reaction", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "revertComment", method: "POST", path: "/api/projects/{pid}/comments/{cid}/revert", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "reactWithKey", method: "POST", path: "/hooks/projects/{pid}/comments/{cid}/reaction", schemes: &[] },
     Operation { id: "socket", method: "GET", path: "/api/projects/{pid}/ws", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "mcp", method: "POST", path: "/mcp/{pid}", schemes: &[Scheme::Agent, Scheme::Session] },
@@ -442,6 +443,15 @@ pub struct ReactionRequest {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// An answer shown under the comment: what was changed, or why nothing was (4000 characters at most).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RevertRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -729,6 +739,14 @@ pub struct ReactParams {
     pub cid: String,
 }
 
+/// Path and query parameters of `revertComment`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RevertCommentParams {
+    pub pid: String,
+    pub cid: String,
+}
+
 /// Path and query parameters of `reactWithKey`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -901,8 +919,11 @@ pub trait Api: Send + Sync + 'static {
     /// `POST /api/projects/{pid}/comments`: Write a comment; it is posted to the project's webhook.
     fn post_comment(&self, who: Self::Principal, req: Req, params: PostCommentParams, body: NewComment) -> impl Future<Output = Result<JsonObject, ApiError>> + Send;
 
-    /// `POST /api/projects/{pid}/comments/{cid}/reaction`: React to a comment: eyes (looking at it) or cleared (dealt with).
+    /// `POST /api/projects/{pid}/comments/{cid}/reaction`: React to a comment: eyes (looking at it) or cleared (dealt with), optionally with a reply.
     fn react(&self, who: Self::Principal, req: Req, params: ReactParams, body: ReactionRequest) -> impl Future<Output = Result<JsonObject, ApiError>> + Send;
+
+    /// `POST /api/projects/{pid}/comments/{cid}/revert`: Put the song back to its checkpoint, the state it was in when the comment was made (one undoable step).
+    fn revert_comment(&self, who: Self::Principal, req: Req, params: RevertCommentParams, body: Option<RevertRequest>) -> impl Future<Output = Result<JsonObject, ApiError>> + Send;
 
     /// `POST /hooks/projects/{pid}/comments/{cid}/reaction`: React to a comment with its own key (what a webhook receiver is given; no other credentials).
     fn react_with_key(&self, req: Req, params: ReactWithKeyParams, body: ReactionRequest) -> impl Future<Output = Result<JsonObject, ApiError>> + Send;
@@ -963,6 +984,7 @@ pub fn router<A: Api>(api: Arc<A>) -> Router {
         .route("/api/projects/:pid/webhook", get(h_get_webhook::<A>).post(h_set_webhook::<A>))
         .route("/api/projects/:pid/comments", get(h_list_comments::<A>).post(h_post_comment::<A>))
         .route("/api/projects/:pid/comments/:cid/reaction", post(h_react::<A>))
+        .route("/api/projects/:pid/comments/:cid/revert", post(h_revert_comment::<A>))
         .route("/hooks/projects/:pid/comments/:cid/reaction", post(h_react_with_key::<A>))
         .route("/api/projects/:pid/ws", get(h_socket::<A>))
         .route("/mcp/:pid", post(h_mcp::<A>))
@@ -1578,6 +1600,22 @@ async fn h_react<A: Api>(State(api): State<Arc<A>>, request: Request) -> Respons
     let request = Request::from_parts(parts, body);
     let body: ReactionRequest = match Json::<ReactionRequest>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
     match api.react(who, req, params, body).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn h_revert_comment<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: RevertCommentParams = match Query::<RevertCommentParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    params.cid = path_map.get("cid").cloned().unwrap_or_default();
+    let request = Request::from_parts(parts, body);
+    let body: Option<RevertRequest> = match Bytes::from_request(request, &()).await { Ok(b) if b.iter().all(|c| c.is_ascii_whitespace()) => None, Ok(b) => match serde_json::from_slice(&b) { Ok(v) => Some(v), Err(e) => return ApiError::bad_request(format!("the request body is not valid: {e}")).into_response() }, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
+    match api.revert_comment(who, req, params, body).await {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => e.into_response(),
     }

@@ -694,6 +694,18 @@
           },
           "actor": {
             "type": "string"
+          },
+          "reply": {
+            "type": "string",
+            "description": "An answer shown under the comment: what was changed, or why nothing was (4000 characters at most)."
+          }
+        }
+      },
+      "RevertRequest": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "string"
           }
         }
       },
@@ -2491,7 +2503,63 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "React to a comment: eyes (looking at it) or cleared (dealt with)."
+        "summary": "React to a comment: eyes (looking at it) or cleared (dealt with), optionally with a reply."
+      }
+    },
+    "/api/projects/{pid}/comments/{cid}/revert": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectId"
+        },
+        {
+          "$ref": "#/components/parameters/CommentId"
+        }
+      ],
+      "post": {
+        "operationId": "revertComment",
+        "tags": [
+          "song"
+        ],
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "agent": []
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevertRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Put the song back to its checkpoint, the state it was in when the comment was made (one undoable step)."
       }
     },
     "/hooks/projects/{pid}/comments/{cid}/reaction": {

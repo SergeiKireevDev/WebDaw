@@ -233,6 +233,13 @@ and open clients show it at once. `GET /api/projects/<id>/comments` lists the co
 context and reaction. The latest 200 are kept, in the project's `.comments.json` (not part of
 `project.json`, and ignored by git: it holds the reaction keys).
 
+A reaction can carry a reply, `"reply": "Lowered the bass by 3 dB in bars 9–16."`, which is shown
+under the comment: what was changed, or why nothing was. And every comment is a checkpoint: the
+song is saved as it is when the comment is made (in the project's `.checkpoints/`), and
+`POST /api/projects/<id>/comments/<comment id>/revert` (the comment's Revert button) puts it back
+to that state. Everything changed since then, by anyone, is taken back as one step, which undo
+restores. Only the song (`project.json`) is saved, not the sound files beside it.
+
 ### Comments answered by Claude
 
 `scripts/comment-bridge.mjs` is a small local server that turns each comment into a prompt for
@@ -247,9 +254,19 @@ node scripts/comment-bridge.mjs     # prints the webhook address, http://127.0.0
 # then set that address as the project's webhook (the comment dialog asks for it)
 ```
 
-The bridge was written for the single-project server, which it found by port and `--project`
-argument; it has not been updated for project ids yet (the payload's `project.id`, and the
-project's folder `<data>/projects/<id>/` with its `.token`).
+The bridge finds a comment's project on this machine through the server that sent it: the
+payload's `project.id` and the server's `--data` folder give `<data>/projects/<id>/` (with its
+`.token`); the older single-project server is found by its port and `--project` argument. When
+the server's public address is not the one the bridge can reach (a proxy, a self-signed
+certificate), `BRIDGE_SERVERS=https://daw.example.com=http://127.0.0.1:7890` maps one to the other.
+The agent reports with a summary, `POST /done/<token>` with the text as the body, which becomes
+the comment's reply; `POST /reply/<token>` answers a question without clearing the comment.
+
+For a Pi session, the same relay accepts `BRIDGE_HARNESS=pi` (with `BRIDGE_PROVIDER` and
+`BRIDGE_MODEL`). It then checks Pi's active model and waits for the prompt to be accepted before
+marking the comment seen; comments received while Pi is working are queued as follow-ups.
+`BRIDGE_PROJECTS` restricts the relay to a comma-separated list of project folders, and
+`BRIDGE_QUIET=1` keeps the secret webhook address out of service logs.
 
 The secret in the address is what lets a comment through, since a comment ends up as a prompt
 for an agent that can edit files; the bridge listens on 127.0.0.1 only. It reads Oyster's token

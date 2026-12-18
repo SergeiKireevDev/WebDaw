@@ -10,6 +10,7 @@ target/
 .token
 .webhook
 .comments.json
+.checkpoints/
 .env
 .env.*
 !.env.example

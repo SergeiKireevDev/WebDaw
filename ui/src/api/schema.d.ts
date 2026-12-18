@@ -638,8 +638,28 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** React to a comment: eyes (looking at it) or cleared (dealt with). */
+        /** React to a comment: eyes (looking at it) or cleared (dealt with), optionally with a reply. */
         post: operations["react"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{pid}/comments/{cid}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                cid: components["parameters"]["CommentId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Put the song back to its checkpoint, the state it was in when the comment was made (one undoable step). */
+        post: operations["revertComment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -958,6 +978,11 @@ export interface components {
             reaction: "eyes" | "cleared";
             /** @description The comment's own key (keyed endpoint only). */
             key?: string;
+            actor?: string;
+            /** @description An answer shown under the comment: what was changed, or why nothing was (4000 characters at most). */
+            reply?: string;
+        };
+        RevertRequest: {
             actor?: string;
         };
         /** @description Every device kind with its parameters, and every command. */
@@ -2095,6 +2120,38 @@ export interface operations {
                     };
                 };
             };
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    revertComment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                cid: components["parameters"]["CommentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RevertRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["Error"];
             401: components["responses"]["Error"];
             404: components["responses"]["Error"];
         };

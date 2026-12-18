@@ -193,6 +193,14 @@ export class FakeServer {
   }
 
   private song(sub: string, method: string, body: any, u: URL, json: (d: unknown, s?: number) => Response, err: (s: number, e: string) => Response): Response {
+    const revert = /^\/comments\/([^/]+)\/revert$/.exec(sub);
+    if (revert && method === 'POST') {
+      const c = this.comments.find((x) => x.id === revert[1]);
+      if (!c?.checkpoint) return err(404, 'this comment has no checkpoint');
+      c.reverted = { by: 'human', time: 1_800_000_300, revision: this.project.revision + 1 };
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json(c);
+    }
     switch (sub) {
       case '/state': return json({ project: this.project, can_undo: this.canUndo, can_redo: this.canRedo, transport: this.transport });
       case '/history': return json({ history: this.history, can_undo: this.canUndo, can_redo: this.canRedo });
