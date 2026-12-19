@@ -6,6 +6,7 @@ import { PPQ, beats, meter, pitchName, posText, songEnd, trackKind } from '../li
 import { askText, confirm, errMsg, toast } from '../lib/ui';
 import { pushMeters } from '../lib/meters';
 import { binary, client, ok } from '../api/client';
+import { MixSession } from './mix';
 import { bumpRedraw, emitProbe, emitReconnect, get, live, nkey, set } from './store';
 
 // ---------------------------------------------------------------- lookups
@@ -84,6 +85,7 @@ export function fetchProject() {
       patch.sel = { track: selTrack, clip: selClip };
       if (!live.roll.drag) live.roll.notes = null;
       set(patch);
+      get().mix?.sync(d.project);
       document.title = d.project.name + ' — Web DAW';
     } finally { fetching = null; }
   })();
@@ -103,6 +105,7 @@ export function connect() {
     set({ connected: true });
     if (live.audio) ws.send(JSON.stringify({ type: 'audio', on: true }));
     emitReconnect();
+    get().mix?.refresh();
     fetchProject().then(fetchComments);
   };
   ws.onclose = () => { if (live.ws !== ws) return; set({ connected: false }); wsRetry = window.setTimeout(connect, 1500); };
@@ -124,6 +127,9 @@ export function connect() {
       const who = hh ? actorKind(hh.actor) : 'me';
       if (hh && who !== 'me') toast(h(Fragment, null, h('b', null, hh.actor), ' ', hh.label), who === 'agent' ? 'agent' : '');
       fetchProject();
+      if (ev.type === 'resync') get().mix?.refresh();
+    } else if (ev.type === 'branches') {
+      get().mix?.refresh();
     } else if (ev.type === 'comment') {
       gotComment(ev.comment);
     } else if (ev.type === 'reaction') {
@@ -170,7 +176,7 @@ async function startAudio() {
       const node = new AudioWorkletNode(ctx, 'stream-player', { numberOfInputs: 0, outputChannelCount: [2] });
       // the listening volume sits between the stream and the speakers
       const gain = ctx.createGain();
-      gain.gain.value = monitorGain();
+      gain.gain.value = get().mix ? 0 : monitorGain();
       node.connect(gain).connect(ctx.destination);
       if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
       live.audio = { ctx, node, gain };
@@ -184,10 +190,25 @@ export function monitorGain() {
   return s.monitorMuted ? 0 : Math.pow(s.monitorVolume / 100, 2);
 }
 function applyMonitorGain() {
+  const mix = get().mix;
+  mix?.setGain(monitorGain());
   const a = live.audio; if (!a?.gain) return;
-  // a short ramp instead of a jump, so moving the slider does not click
-  a.gain.gain.setTargetAtTime(monitorGain(), a.ctx.currentTime, 0.015);
+  // Don't mix shared playback into the private audition, or stop anyone else's playback.
+  a.gain.gain.setTargetAtTime(mix ? 0 : monitorGain(), a.ctx.currentTime, 0.015);
 }
+export function openMix() {
+  const { mix, recording, project } = get();
+  if (mix) return mix;
+  if (recording || !project) return null;
+  const session = new MixSession(pid(), project, monitorGain(), fetchProject);
+  set({ mix: session }); applyMonitorGain();
+  return session;
+}
+export function closeMix() {
+  const { mix } = get(); if (!mix) return;
+  mix.dispose(); set({ mix: null }); applyMonitorGain();
+}
+export function toggleMix() { if (get().mix) closeMix(); else openMix(); }
 /** Set how loud the live audio plays in this browser (0–100). Moving it up unmutes. */
 export function setMonitorVolume(v: number) {
   const volume = Math.round(Math.max(0, Math.min(100, v)));
@@ -227,14 +248,18 @@ export function nowTick() {
   return Math.max(0, tick);
 }
 export async function play() {
+  const mix = get().mix; if (mix) return mix.play();
   await audioOn();
   // at the end of the song (and not looping) the server would stop again at once: start from the top
   const p = get().project;
   if (p && !get().loop && nowTick() >= songEnd(p)) await seek(0);
   await transportCall({ action: 'play' }).catch((e) => toast(errMsg(e), 'err'));
 }
-export async function stop() { await transportCall({ action: 'stop' }).catch((e) => toast(errMsg(e), 'err')); }
-export const togglePlay = () => (get().playing ? stop() : play());
+export async function stop() {
+  const mix = get().mix; if (mix) return mix.stop();
+  await transportCall({ action: 'stop' }).catch((e) => toast(errMsg(e), 'err'));
+}
+export const togglePlay = () => (get().mix || !get().playing ? play() : stop());
 export async function seek(tick: number) {
   live.transport = { tick, at: performance.now() };
   if (live.audio) live.audio.node.port.postMessage('flush');
@@ -242,6 +267,7 @@ export async function seek(tick: number) {
   await transportCall({ action: 'seek', position: tick / PPQ }).catch(() => {});
 }
 export async function toggleLoop() {
+  const mix = get().mix; if (mix) return mix.toggleLoop();
   try {
     if (get().loop) { await transportCall({ action: 'loop' }); set({ loop: null }); return; }
     const [, c] = findClip(get().sel.clip);
@@ -329,7 +355,7 @@ export function selectClip(id: string | null) {
   live.roll.notes = null;
   set((s) => ({ sel: { ...s.sel, clip: id } }));
 }
-export function setTab(tab: Tab) { set({ tab, mobileView: 'panel' }); }
+export function setTab(tab: Tab) { closeMix(); set({ tab, mobileView: 'panel' }); }
 /** Open the Automation tab's editor on one control ("volume", "pan" or "<device id>:<param>"). */
 export function openAutomation(trackId: string, target: string) {
   if (!track(trackId)) return;
@@ -444,7 +470,7 @@ export function importAudio() {
 
 // -------------------------------------------------------------- recording
 const rec = { on: false, chunks: [] as Float32Array[][], frames: 0, stream: null as MediaStream | null, src: null as MediaStreamAudioSourceNode | null, startTick: null as number | null, track: '' };
-export const toggleRecord = () => (rec.on ? stopRecord() : startRecord());
+export const toggleRecord = () => (rec.on ? stopRecord() : get().mix ? toast('Return to the arrangement to record.') : startRecord());
 export async function startRecord() {
   const t = track(get().sel.track);
   if (!t || t.kind !== 'audio') { toast('Select an audio track to record onto (add one with “+ Audio”).'); return; }
@@ -539,6 +565,12 @@ export const T = {
 /** What a comment made without a menu is about: selected notes, else the selected clip, the loop, the selected track. */
 export function selectionTarget(): CommentTarget {
   const s = get();
+  if (s.mix) {
+    const slice = s.mix.state.getState().slice;
+    if (!slice) return T.project();
+    const [a, b] = slice, range = T.range(a, b);
+    return { ...range, label: `Full mix · ${range.label}`, from: a / PPQ, to: b / PPQ };
+  }
   const [t, c] = findClip(s.sel.clip);
   if (s.tab === 'roll' && t && c && !c.audio && live.roll.sel.size) {
     const notes = (live.roll.notes || c.notes).filter((n) => live.roll.sel.has(nkey(n)));
@@ -551,6 +583,12 @@ export function selectionTarget(): CommentTarget {
 }
 export function openComment(target: CommentTarget) {
   const s = get(), loop = s.loop;
+  if (s.mix) {
+    const slice = s.mix.state.getState().slice;
+    set({ composing: { target, context: { tab: 'mix', playhead: s.mix.position() / PPQ,
+      selection: { track: null, clip: null, loop: slice ? [slice[0] / PPQ, slice[1] / PPQ] : null } } } });
+    return;
+  }
   // what was selected when the comment was started, whatever the target is (ids only: the
   // receiver can read the project itself; the loop and playhead are not in it)
   set({ composing: { target, context: { playhead: beats(nowTick()), tab: s.tab, selection: { track: s.sel.track, clip: s.sel.clip, loop: loop ? [beats(loop[0]), beats(loop[1])] : null } } } });
@@ -582,6 +620,15 @@ export async function setWebhook() {
  *  since is named in a notification; the rest is still restored. */
 export async function showComment(c: Comment) {
   const tg = c.target || ({} as CommentTarget), cx = c.context || {}, sel = cx.selection || ({} as NonNullable<typeof cx.selection>);
+  if (cx.tab === 'mix') {
+    const mix = openMix();
+    if (mix && tg.kind === 'range' && tg.from != null && tg.to != null) {
+      const a = Math.max(0, Math.round(tg.from * PPQ)), b = Math.min(mix.end, Math.round(tg.to * PPQ));
+      if (b > a) { mix.fit(); mix.select([a, b]); }
+    }
+    return;
+  }
+  closeMix();
   const gone: string[] = [];
   const t = track(tg.track) || track(sel.track);
   if (tg.track && !track(tg.track)) gone.push('its track');

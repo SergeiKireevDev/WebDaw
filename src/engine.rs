@@ -172,6 +172,7 @@ struct RtTrack {
     gain_init: bool,
     comp: [DelayLine; 2],
     comp_delay: usize,
+    output_latency: usize,
     peak: [f64; 2],
     out: Option<usize>,
     sends: Vec<(usize, f64)>,
@@ -314,6 +315,38 @@ impl Engine {
         self.flush_notes();
     }
 
+    /// Start a fresh monitor engine near the selection. Chase notes already
+    /// held at this sample; ordinary playback will deliver later onsets. Use
+    /// the last loop iteration for each note, not a walk from the first bar.
+    pub(crate) fn cue_preview(&mut self, frame: usize) {
+        self.pos = frame as i64;
+        if frame == 0 {
+            return;
+        }
+        let spt = self.samples_per_tick();
+        let sample = |tick: i64| (tick as f64 * spt).round() as i64;
+        let last_tick = ((frame as f64 - 0.5) / spt).ceil() as i64 - 1;
+        for (pt, rt) in self.project.tracks.iter().zip(&mut self.tracks) {
+            let Some(rt) = rt else { continue };
+            let Some(inst) = &mut rt.inst else { continue };
+            for c in pt.clips.iter().filter(|c| !c.muted && c.start <= last_tick && c.start + c.length > last_tick) {
+                let period = c.loop_length.filter(|&len| len > 0).unwrap_or(c.length);
+                for note in &c.notes {
+                    let first = c.start + note.start;
+                    if note.start >= period || first > last_tick {
+                        continue;
+                    }
+                    let on = first + (last_tick - first) / period * period;
+                    let off = sample((on + note.length).min(c.start + c.length));
+                    if sample(on) < self.pos && self.pos < off {
+                        inst.dev.note_on(note.pitch, note.velocity.max(1));
+                        rt.pending_off.push((off, note.pitch));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         if self.playing && !playing {
             self.flush_notes();
@@ -438,6 +471,7 @@ impl Engine {
                     gain_init: false,
                     comp: [DelayLine::new(2), DelayLine::new(2)],
                     comp_delay: 0,
+                    output_latency: 0,
                     peak: [0.0; 2],
                     out: None,
                     sends: vec![],
@@ -658,6 +692,7 @@ impl Engine {
                 Some(o) => max_in[o].saturating_sub(acc[i]),
                 None => 0,
             };
+            t.output_latency = acc[i] + want;
             if want != t.comp_delay {
                 t.comp_delay = want;
                 t.comp = [DelayLine::new(want + 2), DelayLine::new(want + 2)];
@@ -666,8 +701,46 @@ impl Engine {
         self.total_latency = acc.get(self.master).copied().unwrap_or(0);
     }
 
+    /// Restrict only this monitor's output and sends. Keep the saved solo
+    /// gates, buses and pre-fader sidechain keys intact, even for excluded tracks.
+    pub(crate) fn isolate_sources(&mut self, ids: &[String]) {
+        if ids.is_empty() { return; }
+        for (pt, rt) in self.project.tracks.iter().zip(&mut self.tracks) {
+            if matches!(pt.kind, TrackKind::Instrument | TrackKind::Audio) && !ids.contains(&pt.id) {
+                if let Some(t) = rt {
+                    t.out_open = false;
+                    t.sends_open.fill(false);
+                }
+            }
+        }
+    }
+
+    /// Latency of each post-fader tap that has an open path to the master.
+    /// A track feeding only a muted bus or a closed solo route isn't audible.
+    pub(crate) fn source_taps(&self) -> Vec<Option<usize>> {
+        let mut open = vec![false; self.tracks.len()];
+        let mut taps = vec![None; self.tracks.len()];
+        for &i in self.order.iter().rev() {
+            let t = self.tracks[i].as_ref().unwrap();
+            let pt = &self.project.tracks[i];
+            open[i] = !pt.mute && (i == self.master
+                || (t.out_open && t.out.is_some_and(|j| open[j]))
+                || t.sends.iter().zip(&t.sends_open).any(|(&(j, gain), &gate)| gate && gain > 0.0 && open[j]));
+            if open[i] && matches!(pt.kind, TrackKind::Instrument | TrackKind::Audio) {
+                taps[i] = Some(t.output_latency);
+            }
+        }
+        taps
+    }
+
     /// Render `out.len()` frames, advancing the transport if playing.
     pub fn process(&mut self, out: &mut [Frame]) {
+        self.process_tapped(out, |_, _| {});
+    }
+
+    /// Observe the post-fader buffers together so every thumbnail reflects
+    /// the same performance, even for free-running instruments.
+    pub(crate) fn process_tapped(&mut self, out: &mut [Frame], mut tap: impl FnMut(usize, &[Frame])) {
         let mut done = 0;
         while done < out.len() {
             let mut n = (out.len() - done).min(CHUNK);
@@ -686,6 +759,9 @@ impl Engine {
                 }
             }
             self.block(&mut out[done..done + n]);
+            for (i, track) in self.tracks.iter().enumerate() {
+                if let Some(rt) = track { tap(i, &rt.buf[..n]); }
+            }
             done += n;
         }
     }

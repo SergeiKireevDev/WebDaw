@@ -6,6 +6,8 @@ use crate::time::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+mod variation;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FieldDoc {
     pub name: &'static str,
@@ -165,6 +167,16 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("length", "duration", false, "Set note length"),
             f("length_scale", "number", false, "Multiply note length (e.g. 0.5 for staccato)"),
         ], r#"{"cmd":"edit_notes","clip":"lead/hook","transpose":12}"#),
+        c("vary_slice", "Vary selected sources in a song range. Tone adds automated EQ; melody rewrites complete pitched notes in the range, unrolling affected loops. Preview the same command with POST /api/projects/{pid}/mix-preview before applying.", vec![
+            f("from", "position", true, "Start on the song timeline"),
+            f("to", "position", true, "End, exclusive"),
+            f("tracks", "array", true, "Instrument or audio track ids"),
+            f("tone", "bool", false, "Shape the sound of the selected tracks"),
+            f("melody", "bool", false, "Change pitched instrument notes, not drum pads or audio"),
+            f("variant", "integer", true, "Variation 1..8"),
+            f("seed", "integer", false, "Repeatable batch seed (default 0)"),
+            f("idea", "object", false, "Agent recipe: eq [low,mid,high] dB (-12..12), steps array of pitch-collection offsets (-8..8); include just the requested changes"),
+        ], r#"{"cmd":"vary_slice","from":0,"to":4,"tracks":["lead"],"tone":true,"melody":true,"variant":1}"#),
         c("set_automation", "Set an automation lane on a track (replaces the lane). Values ramp linearly between points.", vec![
             f("track", "id", true, "Track id"),
             f("target", "string", true, "\"volume\" (dB), \"pan\", or \"<device id>:<param>\" e.g. \"pad/filter:cutoff\""),
@@ -1206,6 +1218,7 @@ pub fn apply_command(p: &mut Project, cmd: &Value) -> R<Value> {
             sort_notes(&mut clip.notes);
             Ok(json!({ "changed": changed }))
         }
+        "vary_slice" => variation::apply(p, o),
         "set_automation" => {
             let tid = get_str(o, "track")?.to_string();
             let ti = track_idx(p, &tid)?;

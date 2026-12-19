@@ -47,6 +47,71 @@ pub struct Rendered {
     pub sample_rate: u32,
 }
 
+/// Native-rate, private monitor. Warm at most two seconds of effect history
+/// plus a partial engine chunk, even near the end of a long arrangement. This
+/// is a live audition, not an export: very long tails may differ. The sink
+/// can cancel while warming up (empty blocks) or during playback.
+pub fn preview(project: Arc<Project>, dir: &Path, frames: std::ops::Range<usize>, sink: impl FnMut(&[Frame]) -> bool) {
+    preview_solo(project, dir, frames, &[], sink);
+}
+
+fn monitor_engine(project: Arc<Project>, dir: &Path, start: usize) -> Engine {
+    let mut engine = Engine::new(project.sample_rate as f64, dir.to_owned());
+    let cue = start.saturating_sub(2 * project.sample_rate as usize);
+    let cue = cue / crate::engine::CHUNK * crate::engine::CHUNK;
+    engine.sync(project);
+    engine.cue_preview(cue);
+    engine.set_playing(true);
+    engine
+}
+
+/// The waveform picker taps all sources in one performance of just this range.
+/// A long clip containing a rest therefore ranks below an audible short note.
+pub(crate) fn source_peaks(project: Arc<Project>, dir: &Path, frames: std::ops::Range<usize>, cancelled: impl Fn() -> bool) -> Vec<Vec<f32>> {
+    let mut engine = monitor_engine(project, dir, frames.start);
+    let taps = engine.source_taps();
+    let span = frames.len();
+    let width = span.min(1024);
+    let mut peaks = vec![Vec::<f32>::new(); taps.len()];
+    let end = frames.end + engine.latency();
+    let mut out = vec![[0.0; 2]; crate::engine::CHUNK];
+    while (engine.pos as usize) < end && !cancelled() {
+        let pos = engine.pos as usize;
+        engine.process_tapped(&mut out, |i, buf| {
+            let Some(delay) = taps[i] else { return };
+            let start = frames.start + delay;
+            let first = start.saturating_sub(pos);
+            let last = (start + span).saturating_sub(pos).min(buf.len());
+            if first >= last { return; }
+            let bins = &mut peaks[i];
+            if bins.is_empty() { bins.resize(width, 0.0); }
+            for (j, f) in buf[first..last].iter().enumerate() {
+                let k = (pos + first + j - start) * width / span;
+                bins[k] = bins[k].max(f[0].abs().max(f[1].abs()) as f32);
+            }
+        });
+    }
+    peaks
+}
+
+pub(crate) fn preview_solo(project: Arc<Project>, dir: &Path, frames: std::ops::Range<usize>, solo: &[String], mut sink: impl FnMut(&[Frame]) -> bool) {
+    let mut engine = monitor_engine(project, dir, frames.start);
+    engine.isolate_sources(solo);
+    let cue = engine.pos as usize;
+    let start = frames.start + engine.latency();
+    let end = frames.end + engine.latency();
+    let mut block = vec![[0.0; 2]; 4096];
+    for pos in (cue..end).step_by(block.len()) {
+        let n = block.len().min(end - pos);
+        // Finish the last engine chunk just as a full pass would, then crop.
+        // Shortening the last control block can otherwise change fader ramps.
+        engine.process(&mut block[..n.next_multiple_of(crate::engine::CHUNK)]);
+        if !sink(&block[start.saturating_sub(pos).min(n)..n]) {
+            break;
+        }
+    }
+}
+
 pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     let mut proj = project.clone();
     if !opts.tracks.is_empty() {

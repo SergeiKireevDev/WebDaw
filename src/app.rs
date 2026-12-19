@@ -59,8 +59,9 @@ pub struct App {
     /// The latest comments sent from this project, kept so they can be listed and reacted to.
     /// Saved in the project's `.comments.json` (see `save_comments`).
     pub comments: Mutex<Vec<Value>>,
-    /// The address the webhook's receiver reacts to a comment at, e.g.
-    /// `https://daw.example.com/hooks/projects/<id>/comments`.
+    /// Slice proposals live beside the project, outside the edit/undo history.
+    pub(crate) branches: Mutex<crate::web::branches::Book>,
+    /// Base address for this project's keyed comment and branch callbacks.
     pub hooks_url: String,
 }
 
@@ -100,6 +101,7 @@ impl App {
             id: id.to_string(),
             base: format!("/api/projects/{id}"),
             store: Mutex::new(store),
+            branches: Mutex::new(crate::web::branches::Book::open(&dir)),
             dir,
             events,
             audio,
@@ -110,7 +112,7 @@ impl App {
             clients: AtomicUsize::new(0),
             webhook: Mutex::new(webhook),
             comments: Mutex::new(comments),
-            hooks_url: format!("{}/hooks/projects/{id}/comments", public_url.trim_end_matches('/')),
+            hooks_url: format!("{}/hooks/projects/{id}", public_url.trim_end_matches('/')),
         });
         let a = app.clone();
         std::thread::Builder::new().name("playback".into()).spawn(move || playback(a, rx)).expect("spawn playback thread");
@@ -206,6 +208,16 @@ impl App {
 }
 
 const CHUNK: usize = 480; // 10 ms at 48 kHz
+
+/// Live playback and private previews use the same interleaved stereo format.
+pub(crate) fn stereo_pcm(frames: &[crate::dsp::Frame]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(frames.len() * 8);
+    for f in frames {
+        bytes.extend_from_slice(&(f[0] as f32).to_le_bytes());
+        bytes.extend_from_slice(&(f[1] as f32).to_le_bytes());
+    }
+    bytes
+}
 
 /// Renders audio slightly ahead of real time and broadcasts it to listening clients.
 fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
@@ -319,12 +331,7 @@ fn playback(app: Arc<App>, rx: mpsc::Receiver<Ctl>) {
             e[0] = e[0].max(pk[0]);
             e[1] = e[1].max(pk[1]);
         }
-        let mut bytes = Vec::with_capacity(CHUNK * 8);
-        for f in buf.iter() {
-            bytes.extend_from_slice(&(f[0] as f32).to_le_bytes());
-            bytes.extend_from_slice(&(f[1] as f32).to_le_bytes());
-        }
-        let _ = app.audio.send(Arc::new(bytes));
+        let _ = app.audio.send(Arc::new(stereo_pcm(&buf)));
         publish_state(&app, &engine, &mut peaks, &mut last_state, false);
         publish_probes(&app, &mut engine, &mut last_probe);
     }

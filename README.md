@@ -153,8 +153,8 @@ daw call render --project <id> '{}'      # writes a WAV and returns loudness, pe
 
 ## What is in it
 
-- **Document and commands**: 23 commands (tracks, devices, clips, notes, automation, sends,
-  audio clips). Batches are atomic. Undo is scoped by actor, so a person can undo their own
+- **Document and commands**: 24 commands (tracks, devices, clips, notes, automation, sends,
+  audio clips, slice variations). Batches are atomic. Undo is scoped by actor, so a person can undo their own
   edits without undoing an agent's.
 - **Engine**: 64-bit float, sample-accurate note timing, latency compensation across the whole
   graph, sidechain, sends and buses, solo and stems, tracks processed in parallel. Renders are
@@ -194,6 +194,43 @@ daw call render --project <id> '{}'      # writes a WAV and returns loudness, pe
   same time axis; double-click a lane to edit it. History with actor names, command palette
   (Ctrl+K, which also accepts raw JSON commands), live audio streamed from the server,
   MIDI keyboard input.
+
+## Full mix and slice branches
+
+Select **Full mix** in the project header (in the menu on phones). Drag across the waveform,
+then choose **Comment…** to send the exact range, or **Vary…** to loop it. The instrument
+buttons show the signal in that slice, active sources first. Click one or several to solo
+and target them, or **Clear** to hear the mix again. Playback, seeking, loops and solos are
+private to this browser. The shared transport and saved mixer stay put.
+
+Choose **Tone** for automated EQ, **Melody** for complete pitched notes inside the selection,
+or both. Generate locally or ask the project's webhook for 1–8 alternatives (four by default).
+Keep working elsewhere while the agent runs. Click the forks below the waveform to audition
+each take in the mix. **Space** plays or pauses, **L** loops, **0** returns to the original and
+**1–8** switch takes. **Apply variation** writes editable notes and automation as one undoable
+edit, only if the previewed revision still matches. Other forks stay available. Discarding a
+fork cancels its callback without changing the song.
+
+The overview is mapped once on opening; **Refresh waveform** rebuilds it. Edits invalidate
+cached audio, not the selection or the whole map. The monitor streams native-rate audio and
+caches short phrases (up to 16 seconds, 96 MiB total). Its bounded lead-in chases held notes;
+long effect tails and free-running instruments can differ from an export. No preview writes a file.
+
+### Agent proposals
+
+The project's existing webhook receives `mix_branch` events separately from `comment` events.
+The receiver posts `{"key":"…","takes":[…]}` to `callback.url` with `callback.key`. Each take
+has a short `name` and only the requested fields: `eq` (low, mid and high gains in ±12 dB)
+and/or `steps` (1–128 offsets from −8 to 8 in the source pitch collection). The key cannot edit
+the song, select other tracks or complete another job. Pending and completed branches live in
+`.mix-branches.json` beside the project, outside its edit history. See `/docs/api/` for the
+project-scoped `branches` and `mix-preview` endpoints.
+
+`scripts/comment-bridge.mjs` handles proposals in a separate Oyster conversation. Set
+`BRIDGE_DAW_URL` to the server origin (default `http://127.0.0.1:7890`) and `DAW_PUBLIC_URL`
+if the server advertises a different public origin. Use `BRIDGE_HARNESS=pi` for Pi proposals
+instead of Claude Code. Only give the webhook address to trusted projects: ordinary comments
+are still requests to an editing agent, not proposals.
 
 ## Live device data
 

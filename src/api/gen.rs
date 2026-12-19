@@ -111,6 +111,12 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { id: "uploadAudio", method: "POST", path: "/api/projects/{pid}/upload", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "getPeaks", method: "GET", path: "/api/projects/{pid}/peaks", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "getRenderFile", method: "GET", path: "/api/projects/{pid}/renders/{file}", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "mixPreview", method: "POST", path: "/api/projects/{pid}/mix-preview", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "listBranches", method: "GET", path: "/api/projects/{pid}/branches", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "createBranch", method: "POST", path: "/api/projects/{pid}/branches", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "applyBranch", method: "POST", path: "/api/projects/{pid}/branches/{bid}/apply", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "discardBranch", method: "POST", path: "/api/projects/{pid}/branches/{bid}/discard", schemes: &[Scheme::Session, Scheme::Agent] },
+    Operation { id: "completeBranch", method: "POST", path: "/hooks/projects/{pid}/branches/{bid}", schemes: &[] },
     Operation { id: "getWebhook", method: "GET", path: "/api/projects/{pid}/webhook", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "setWebhook", method: "POST", path: "/api/projects/{pid}/webhook", schemes: &[Scheme::Session, Scheme::Agent] },
     Operation { id: "listComments", method: "GET", path: "/api/projects/{pid}/comments", schemes: &[Scheme::Session, Scheme::Agent] },
@@ -387,6 +393,87 @@ pub struct NoteRequest {
     pub on: Option<bool>,
 }
 
+/// A range in quarter-note beats and the sources to vary. Choose tone, melody or both.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceSpec {
+    pub revision: i64,
+    pub from: f64,
+    pub to: f64,
+    pub tracks: Vec<String>,
+    pub tone: bool,
+    pub melody: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
+    /// Send a mix_branch webhook instead of generating locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SliceBranchStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl SliceBranchStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SliceBranchStatus::Pending => "pending",
+            SliceBranchStatus::Ready => "ready",
+            SliceBranchStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceTake {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub command: JsonObject,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceBranch {
+    pub id: String,
+    /// A range in quarter-note beats and the sources to vary. Choose tone, melody or both.
+    pub spec: SliceSpec,
+    pub status: SliceBranchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub takes: Vec<SliceTake>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchList {
+    /// A project webhook is configured.
+    pub agent: bool,
+    pub groups: Vec<SliceBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchChoice {
+    pub take: i64,
+    pub expected_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchProposals {
+    /// Single-use key from the mix_branch callback.
+    pub key: String,
+    /// Report failure instead of supplying takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Each item needs a short name and only the requested fields — eq (three gains in ±12 dB) and/or steps (1–128 pitch offsets from -8 to 8). No commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes: Option<Vec<JsonObject>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Webhook {
     #[serde(default)]
@@ -447,6 +534,45 @@ pub struct ReactionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Error {
     pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MixPreviewMode {
+    #[serde(rename = "pcm")]
+    Pcm,
+    #[serde(rename = "live")]
+    Live,
+    #[serde(rename = "peaks")]
+    Peaks,
+    #[serde(rename = "sources")]
+    Sources,
+}
+
+impl MixPreviewMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MixPreviewMode::Pcm => "pcm",
+            MixPreviewMode::Live => "live",
+            MixPreviewMode::Peaks => "peaks",
+            MixPreviewMode::Sources => "sources",
+        }
+    }
+}
+
+/// Private audition in beats. Omit both endpoints for the whole song or variation. Solo IDs are local to this audition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixPreview {
+    pub revision: i64,
+    pub mode: MixPreviewMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo: Option<Vec<String>>,
+    /// A vary_slice command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation: Option<JsonObject>,
 }
 
 // --------------------------------------------------------------- parameters
@@ -693,6 +819,51 @@ pub struct GetRenderFileParams {
     pub file: String,
 }
 
+/// Path and query parameters of `mixPreview`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MixPreviewParams {
+    pub pid: String,
+}
+
+/// Path and query parameters of `listBranches`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ListBranchesParams {
+    pub pid: String,
+}
+
+/// Path and query parameters of `createBranch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CreateBranchParams {
+    pub pid: String,
+}
+
+/// Path and query parameters of `applyBranch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ApplyBranchParams {
+    pub pid: String,
+    pub bid: String,
+}
+
+/// Path and query parameters of `discardBranch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DiscardBranchParams {
+    pub pid: String,
+    pub bid: String,
+}
+
+/// Path and query parameters of `completeBranch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CompleteBranchParams {
+    pub pid: String,
+    pub bid: String,
+}
+
 /// Path and query parameters of `getWebhook`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -889,6 +1060,24 @@ pub trait Api: Send + Sync + 'static {
     /// `GET /api/projects/{pid}/renders/{file}`: Download a rendered file.
     fn get_render_file(&self, who: Self::Principal, params: GetRenderFileParams, request: Request) -> impl Future<Output = Response> + Send;
 
+    /// `POST /api/projects/{pid}/mix-preview`: Stream a private monitor without moving the transport or writing a render.
+    fn mix_preview(&self, who: Self::Principal, params: MixPreviewParams, request: Request) -> impl Future<Output = Response> + Send;
+
+    /// `GET /api/projects/{pid}/branches`: List independent timeline branches and their preview commands, never callback keys.
+    fn list_branches(&self, who: Self::Principal, req: Req, params: ListBranchesParams) -> impl Future<Output = Result<BranchList, ApiError>> + Send;
+
+    /// `POST /api/projects/{pid}/branches`: Request alternatives for a slice, without editing the project.
+    fn create_branch(&self, who: Self::Principal, req: Req, params: CreateBranchParams, body: SliceSpec) -> impl Future<Output = Result<SliceBranch, ApiError>> + Send;
+
+    /// `POST /api/projects/{pid}/branches/{bid}/apply`: Commit one take as an undoable edit and retire just this branch.
+    fn apply_branch(&self, who: Self::Principal, req: Req, params: ApplyBranchParams, body: BranchChoice) -> impl Future<Output = Result<CommandResults, ApiError>> + Send;
+
+    /// `POST /api/projects/{pid}/branches/{bid}/discard`: Remove the alternatives and invalidate any outstanding callback.
+    fn discard_branch(&self, who: Self::Principal, req: Req, params: DiscardBranchParams) -> impl Future<Output = Result<(), ApiError>> + Send;
+
+    /// `POST /hooks/projects/{pid}/branches/{bid}`: Submit proposals for this request only. Does not grant project access or apply edits.
+    fn complete_branch(&self, req: Req, params: CompleteBranchParams, body: BranchProposals) -> impl Future<Output = Result<(), ApiError>> + Send;
+
     /// `GET /api/projects/{pid}/webhook`: Where comments on this project are sent.
     fn get_webhook(&self, who: Self::Principal, req: Req, params: GetWebhookParams) -> impl Future<Output = Result<Webhook, ApiError>> + Send;
 
@@ -960,6 +1149,11 @@ pub fn router<A: Api>(api: Arc<A>) -> Router {
         .route("/api/projects/:pid/upload", post(h_upload_audio::<A>))
         .route("/api/projects/:pid/peaks", get(h_get_peaks::<A>))
         .route("/api/projects/:pid/renders/:file", get(h_get_render_file::<A>))
+        .route("/api/projects/:pid/mix-preview", post(h_mix_preview::<A>))
+        .route("/api/projects/:pid/branches", get(h_list_branches::<A>).post(h_create_branch::<A>))
+        .route("/api/projects/:pid/branches/:bid/apply", post(h_apply_branch::<A>))
+        .route("/api/projects/:pid/branches/:bid/discard", post(h_discard_branch::<A>))
+        .route("/hooks/projects/:pid/branches/:bid", post(h_complete_branch::<A>))
         .route("/api/projects/:pid/webhook", get(h_get_webhook::<A>).post(h_set_webhook::<A>))
         .route("/api/projects/:pid/comments", get(h_list_comments::<A>).post(h_post_comment::<A>))
         .route("/api/projects/:pid/comments/:cid/reaction", post(h_react::<A>))
@@ -1507,6 +1701,93 @@ async fn h_get_render_file<A: Api>(State(api): State<Arc<A>>, request: Request) 
     let request = Request::from_parts(parts, body);
     let _ = req;
     api.get_render_file(who, params, request).await
+}
+
+async fn h_mix_preview<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: MixPreviewParams = match Query::<MixPreviewParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    let request = Request::from_parts(parts, body);
+    let _ = req;
+    api.mix_preview(who, params, request).await
+}
+
+async fn h_list_branches<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: ListBranchesParams = match Query::<ListBranchesParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    let _ = body;
+    match api.list_branches(who, req, params).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn h_create_branch<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: CreateBranchParams = match Query::<CreateBranchParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    let request = Request::from_parts(parts, body);
+    let body: SliceSpec = match Json::<SliceSpec>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
+    match api.create_branch(who, req, params, body).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn h_apply_branch<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: ApplyBranchParams = match Query::<ApplyBranchParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    params.bid = path_map.get("bid").cloned().unwrap_or_default();
+    let request = Request::from_parts(parts, body);
+    let body: BranchChoice = match Json::<BranchChoice>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
+    match api.apply_branch(who, req, params, body).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn h_discard_branch<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let who = match api.authenticate(&req, &[Scheme::Session, Scheme::Agent]).await { Ok(w) => w, Err(e) => return e.into_response() };
+    let mut params: DiscardBranchParams = match Query::<DiscardBranchParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    params.bid = path_map.get("bid").cloned().unwrap_or_default();
+    let _ = body;
+    match api.discard_branch(who, req, params).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn h_complete_branch<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let path_map = match Path::<HashMap<String, String>>::from_request_parts(&mut parts, &()).await { Ok(Path(m)) => m, Err(_) => HashMap::new() };
+    let req = Req { headers: parts.headers.clone(), uri: parts.uri.clone(), path: path_map.clone() };
+    let mut params: CompleteBranchParams = match Query::<CompleteBranchParams>::try_from_uri(&parts.uri) { Ok(Query(q)) => q, Err(e) => return ApiError::bad_request(format!("{}", e.body_text())).into_response() };
+    params.pid = path_map.get("pid").cloned().unwrap_or_default();
+    params.bid = path_map.get("bid").cloned().unwrap_or_default();
+    let request = Request::from_parts(parts, body);
+    let body: BranchProposals = match Json::<BranchProposals>::from_request(request, &()).await { Ok(Json(b)) => b, Err(e) => return ApiError::bad_request(e.body_text()).into_response() };
+    match api.complete_branch(req, params, body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn h_get_webhook<A: Api>(State(api): State<Arc<A>>, request: Request) -> Response {

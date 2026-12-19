@@ -4,6 +4,9 @@
 //! People sign in with Google (OAuth 2.0) and get a session cookie; they reach the projects
 //! they own or contribute to. Agents use one project with its agent token.
 
+pub(crate) mod branches;
+pub mod preview;
+
 use crate::api::gen::{self, *};
 use crate::app::{App, Ctl};
 use crate::auth::{self, OAuthProvider, OAUTH_COOKIE, SESSION_COOKIE};
@@ -321,7 +324,7 @@ fn deliver(url: &str, payload: &Value) -> Result<u16, String> {
         Ok(r) => Ok(r.status()),
         Err(ureq::Error::Status(code, r)) => {
             let said: String = r.into_string().unwrap_or_default().trim().chars().take(200).collect();
-            Err(format!("the webhook refused the comment: HTTP {code}{}", if said.is_empty() { String::new() } else { format!(" ({said})") }))
+            Err(format!("the webhook refused the request: HTTP {code}{}", if said.is_empty() { String::new() } else { format!(" ({said})") }))
         }
         Err(e) => Err(format!("the webhook could not be reached: {e}")),
     }
@@ -927,6 +930,47 @@ impl Api for Server {
         }
     }
 
+    async fn mix_preview(&self, who: Who, params: MixPreviewParams, request: Request) -> Response {
+        if let Err(e) = self.access(&who, &params.pid, request.headers(), None) {
+            return e.into_response();
+        }
+        let app = match self.app(&params.pid) {
+            Ok(app) => app,
+            Err(e) => return e.into_response(),
+        };
+        match Json::<MixPreview>::from_request(request, &()).await {
+            Ok(Json(body)) => preview::monitor(app.project(), app.dir.clone(), json!(body)),
+            Err(e) => ApiError::bad_request(e.body_text()).into_response(),
+        }
+    }
+
+    async fn list_branches(&self, who: Who, req: Req, params: ListBranchesParams) -> Result<BranchList, ApiError> {
+        self.access(&who, &params.pid, &req.headers, None)?;
+        Ok(branches::list(self.app(&params.pid)?.as_ref()))
+    }
+
+    async fn create_branch(&self, who: Who, req: Req, params: CreateBranchParams, body: SliceSpec) -> Result<SliceBranch, ApiError> {
+        let a = self.access(&who, &params.pid, &req.headers, None)?;
+        branches::create(self.app(&params.pid)?, &a.actor, body)
+    }
+
+    async fn apply_branch(&self, who: Who, req: Req, params: ApplyBranchParams, body: BranchChoice) -> Result<CommandResults, ApiError> {
+        let a = self.access(&who, &params.pid, &req.headers, None)?;
+        branches::apply(self.app(&params.pid)?.as_ref(), &params.bid, &a.actor, body)
+    }
+
+    async fn discard_branch(&self, who: Who, req: Req, params: DiscardBranchParams) -> Result<(), ApiError> {
+        self.access(&who, &params.pid, &req.headers, None)?;
+        branches::discard(self.app(&params.pid)?.as_ref(), &params.bid)
+    }
+
+    async fn complete_branch(&self, _req: Req, params: CompleteBranchParams, body: BranchProposals) -> Result<(), ApiError> {
+        if self.db.project_by_id(&params.pid).map_err(ie)?.is_none() {
+            return Err(branches::refused());
+        }
+        branches::complete(self.app(&params.pid)?.as_ref(), &params.bid, body)
+    }
+
     async fn get_webhook(&self, who: Who, req: Req, params: GetWebhookParams) -> Result<Webhook, ApiError> {
         self.access(&who, &params.pid, &req.headers, None)?;
         Ok(Webhook { url: self.app(&params.pid)?.webhook.lock().unwrap().clone() })
@@ -934,7 +978,9 @@ impl Api for Server {
 
     async fn set_webhook(&self, who: Who, req: Req, params: SetWebhookParams, body: WebhookSet) -> Result<Webhook, ApiError> {
         self.access(&who, &params.pid, &req.headers, None)?;
-        let url = self.app(&params.pid)?.set_webhook(&body.url).map_err(ApiError::bad_request)?;
+        let app = self.app(&params.pid)?;
+        let url = app.set_webhook(&body.url).map_err(ApiError::bad_request)?;
+        app.emit(json!({"type":"branches"}));
         Ok(Webhook { url })
     }
 
@@ -978,7 +1024,7 @@ impl Api for Server {
         let payload = json!({
             "event": "comment",
             "id": id,
-            "reaction": {"url": format!("{}/{id}/reaction", app.hooks_url), "key": key},
+            "reaction": {"url": format!("{}/comments/{id}/reaction", app.hooks_url), "key": key},
             "text": text,
             "author": a.actor,
             "time": now.as_secs(),

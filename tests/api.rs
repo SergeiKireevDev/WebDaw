@@ -577,6 +577,95 @@ fn song_endpoints() {
 }
 
 #[test]
+fn mix_branches_belong_to_one_project_and_callbacks_can_only_propose() {
+    let env = start(vec![FakeUser::new("Ada", "ada@example.com"), FakeUser::new("Other", "other@example.com")]);
+    let ada = env.sign_in("ada@example.com");
+    let other = env.sign_in("other@example.com");
+    let id = new_project(&ada, "Branches");
+    let base = format!("/api/projects/{id}");
+    let list = format!("{base}/branches");
+    let preview = format!("{base}/mix-preview");
+    let rev = ada.post(&format!("{base}/commands"), json!({"commands":[
+        {"cmd":"add_track","name":"Lead"},
+        {"cmd":"add_clip","track":"lead","start":0,"length":8,"notes":"C4 1.1.0 1/4; E4 2.1.0 1/4"}
+    ]})).json()["revision"].as_i64().unwrap();
+    let spec = json!({"revision":rev,"from":0,"to":4,"tracks":["lead"],"tone":true,"melody":false,"agent":false});
+    let listen = json!({"revision":rev,"mode":"sources","from":0,"to":4});
+    assert_eq!(other.get(&list).status, 404);
+    assert_eq!(other.post(&list, spec.clone()).status, 404);
+    assert_eq!(other.post(&preview, listen.clone()).status, 404);
+    assert!(ada.post(&preview, listen).json()["lead"].is_array());
+    assert_eq!(ada.post(&preview, json!({"revision":rev-1,"mode":"live"})).status, 409);
+    let local = ada.post(&list, spec.clone()).json();
+    let local_id = local["id"].as_str().unwrap();
+    assert_eq!(local["takes"].as_array().unwrap().len(), 4);
+    let pcm = ada.post(&preview, json!({"revision":rev,"mode":"pcm","variation":local["takes"][0]["command"]}));
+    assert_eq!(pcm.header("x-mix-mode"), Some("pcm"));
+    assert_eq!(ada.get(&format!("{base}/state")).json()["transport"]["playing"], false);
+    let mut request = spec;
+    request["agent"] = json!(true);
+    request["count"] = json!(2);
+    assert_eq!(ada.post(&list, request.clone()).status, 400, "no webhook");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hook = env.rt.block_on(async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", l.local_addr().unwrap());
+        let app = axum::Router::new().route("/hook", axum::routing::post(move |axum::Json(v): axum::Json<Value>| async move {
+            tx.send(v).unwrap();
+            "ok"
+        }));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    });
+    assert_eq!(ada.post(&format!("{base}/webhook"), json!({"url":hook})).status, 200);
+    let queue = |body| {
+        let group = ada.post(&list, body).json();
+        assert_eq!(group["status"], "pending");
+        let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["id"], group["id"]);
+        assert_eq!(event["author"], "Ada");
+        assert_eq!(event["project"]["id"], id);
+        assert_eq!(event["event"], "mix_branch");
+        event
+    };
+    let first = queue(request.clone());
+    request["from"] = json!(4);
+    request["to"] = json!(8);
+    let second = queue(request);
+    env._server.hub.close(&id); // callback survives release and reopening of the project
+    assert!(!ada.get(&list).body.contains(first["callback"]["key"].as_str().unwrap()));
+    let done = |job: &Value, key: &Value, takes: Value| {
+        let url = job["callback"]["url"].as_str().unwrap();
+        assert_eq!(url, format!("{}/hooks/projects/{id}/branches/{}", env.url, job["id"].as_str().unwrap()));
+        send("POST", url, None, &[], Some(json!({"key":key,"takes":takes}).to_string().as_bytes()), "application/json").status
+    };
+    let a = &first["callback"]["key"];
+    let b = &second["callback"]["key"];
+    let ideas = json!([{"name":"Dark","eq":[0,1,-2]}, {"name":"Light","eq":[0,0,2]}]);
+    assert_eq!(done(&second, a, ideas.clone()), 403);
+    let mut injected = ideas.clone();
+    injected[1]["cmd"] = json!("remove_track");
+    assert_eq!(done(&second, b, injected), 400);
+    assert_eq!(done(&second, b, ideas.clone()), 204);
+    assert_eq!(done(&second, b, ideas.clone()), 403);
+    let groups = ada.get(&list).json()["groups"].clone();
+    assert_eq!(groups[1]["status"], "pending");
+    assert_eq!(groups[2]["status"], "ready");
+    let apply = format!("{list}/{}/apply", second["id"].as_str().unwrap());
+    let choice = json!({"take":2,"expected_revision":rev});
+    assert_eq!(other.post(&apply, choice.clone()).status, 404);
+    assert_eq!(ada.post(&apply, json!({"take":2,"expected_revision":rev-1})).status, 409);
+    assert_eq!(ada.post(&apply, choice).json()["revision"], rev + 1);
+    assert_eq!(ada.get(&list).json()["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(ada.post(&format!("{base}/undo"), json!({})).status, 200);
+    for bid in [first["id"].as_str().unwrap(), local_id] {
+        assert_eq!(ada.post(&format!("{list}/{bid}/discard"), json!({})).status, 204);
+    }
+    assert_eq!(done(&first, a, ideas), 403);
+    assert_eq!(ada.get(&list).json()["groups"], json!([]));
+}
+
+#[test]
 fn websocket_per_project() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};

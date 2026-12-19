@@ -58,6 +58,11 @@ components:
       in: path
       required: true
       schema: { type: string }
+    BranchId:
+      name: bid
+      in: path
+      required: true
+      schema: { type: string }
     CommentId:
       name: cid
       in: path
@@ -289,6 +294,70 @@ components:
         history: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
         can_undo: { type: boolean }
         can_redo: { type: boolean }
+
+    MixPreview:
+      type: object
+      description: Private audition in beats. Omit both endpoints for the whole song or variation. Solo IDs are local to this audition.
+      required: [revision, mode]
+      properties:
+        revision: { type: integer }
+        mode: { type: string, enum: [pcm, live, peaks, sources] }
+        from: { type: number }
+        to: { type: number }
+        solo: { type: array, items: { type: string } }
+        variation: { type: object, additionalProperties: true, description: A vary_slice command. }
+
+    SliceSpec:
+      type: object
+      description: A range in quarter-note beats and the sources to vary. Choose tone, melody or both.
+      required: [revision, from, to, tracks, tone, melody]
+      properties:
+        revision: { type: integer }
+        from: { type: number, minimum: 0 }
+        to: { type: number }
+        tracks: { type: array, items: { type: string }, minItems: 1, maxItems: 128 }
+        tone: { type: boolean }
+        melody: { type: boolean }
+        count: { type: integer, minimum: 1, maximum: 8, default: 4 }
+        agent: { type: boolean, default: true, description: Send a mix_branch webhook instead of generating locally. }
+        text: { type: string, maxLength: 2000 }
+    SliceTake:
+      type: object
+      required: [command]
+      properties:
+        name: { type: string }
+        command: { type: object, additionalProperties: true }
+    SliceBranch:
+      type: object
+      required: [id, spec, status, takes]
+      properties:
+        id: { type: string }
+        spec: { $ref: '#/components/schemas/SliceSpec' }
+        status: { type: string, enum: [pending, ready, failed] }
+        error: { type: string }
+        takes: { type: array, items: { $ref: '#/components/schemas/SliceTake' } }
+    BranchList:
+      type: object
+      required: [agent, groups]
+      properties:
+        agent: { type: boolean, description: A project webhook is configured. }
+        groups: { type: array, items: { $ref: '#/components/schemas/SliceBranch' } }
+    BranchProposals:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string, description: Single-use key from the mix_branch callback. }
+        error: { type: string, description: Report failure instead of supplying takes. }
+        takes:
+          type: array
+          description: Each item needs a short name and only the requested fields — eq (three gains in ±12 dB) and/or steps (1–128 pitch offsets from -8 to 8). No commands.
+          items: { type: object, additionalProperties: true }
+    BranchChoice:
+      type: object
+      required: [take, expected_revision]
+      properties:
+        take: { type: integer, minimum: 1, maximum: 8 }
+        expected_revision: { type: integer }
 
     Webhook:
       type: object
@@ -866,6 +935,97 @@ paths:
         "401":
           $ref: "#/components/responses/Error"
       summary: Download a rendered file.
+
+  /api/projects/{pid}/mix-preview:
+    parameters: [ { $ref: '#/components/parameters/ProjectId' } ]
+    post:
+      operationId: mixPreview
+      tags: [ song ]
+      summary: Stream a private monitor without moving the transport or writing a render.
+      x-raw: true
+      security: [ { session: [] }, { agent: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MixPreview' } } }
+      responses:
+        '200':
+          description: Interleaved stereo f32le at native rate (live is paced), a peak per 128 frames, or JSON thumbnails of active sources.
+          headers:
+            x-mix-mode: { schema: { type: string } }
+            x-mix-frames: { schema: { type: integer } }
+            x-sample-rate: { schema: { type: integer } }
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+            application/json: { schema: { type: object, additionalProperties: { type: array, items: { type: integer } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/projects/{pid}/branches:
+    parameters: [ { $ref: '#/components/parameters/ProjectId' } ]
+    get:
+      operationId: listBranches
+      tags: [ song ]
+      summary: List independent timeline branches and their preview commands, never callback keys.
+      security: [ { session: [] }, { agent: [] } ]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/BranchList' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createBranch
+      tags: [ song ]
+      summary: Request alternatives for a slice, without editing the project.
+      security: [ { session: [] }, { agent: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/SliceSpec' } } }
+      responses:
+        '200': { description: Queued or ready, content: { application/json: { schema: { $ref: '#/components/schemas/SliceBranch' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/projects/{pid}/branches/{bid}/apply:
+    parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/BranchId' } ]
+    post:
+      operationId: applyBranch
+      tags: [ song ]
+      summary: Commit one take as an undoable edit and retire just this branch.
+      security: [ { session: [] }, { agent: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/BranchChoice' } } }
+      responses:
+        '200': { description: Applied, content: { application/json: { schema: { $ref: '#/components/schemas/CommandResults' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/projects/{pid}/branches/{bid}/discard:
+    parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/BranchId' } ]
+    post:
+      operationId: discardBranch
+      tags: [ song ]
+      summary: Remove the alternatives and invalidate any outstanding callback.
+      security: [ { session: [] }, { agent: [] } ]
+      responses:
+        '204': { description: Discarded }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /hooks/projects/{pid}/branches/{bid}:
+    parameters: [ { $ref: '#/components/parameters/ProjectId' }, { $ref: '#/components/parameters/BranchId' } ]
+    post:
+      operationId: completeBranch
+      tags: [ song ]
+      summary: Submit proposals for this request only. Does not grant project access or apply edits.
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/BranchProposals' } } }
+      responses:
+        '204': { description: Received }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 
   /api/projects/{pid}/webhook:
     parameters: [ { $ref: '#/components/parameters/ProjectId' } ]
