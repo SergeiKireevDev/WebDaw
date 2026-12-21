@@ -45,6 +45,7 @@ pub fn default_oversample(project: &Project) -> usize {
 pub struct Rendered {
     pub frames: Vec<Frame>,
     pub sample_rate: u32,
+    pub graph_cache: crate::graph::cache::Stats,
 }
 
 /// Native-rate, private monitor. Warm at most two seconds of effect history
@@ -113,6 +114,10 @@ pub(crate) fn preview_solo(project: Arc<Project>, dir: &Path, frames: std::ops::
 }
 
 pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
+    render_inner(project, dir, opts, std::env::var_os("DAW_NO_GRAPH_CACHE").is_none())
+}
+
+fn render_inner(project: &Project, dir: &Path, opts: &RenderOpts, use_cache: bool) -> Rendered {
     let mut proj = project.clone();
     if !opts.tracks.is_empty() {
         // a stem is the mix with exactly these tracks soloed (a soloed bus brings what feeds it)
@@ -145,6 +150,7 @@ pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     let total = total.div_ceil(os) * os;
     engine.pos = start;
     engine.set_playing(true);
+    let graph_cache = if use_cache { engine.prepare_graph_cache(end.saturating_sub(start) as usize, total + latency) } else { Default::default() };
     let mut buf = vec![[0.0; 2]; total + latency];
     // play the range, then stop the transport and let tails ring out
     let play_len = ((end - start).max(0) as usize).min(buf.len());
@@ -155,6 +161,15 @@ pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
     engine.set_playing(false);
     for chunk in tail.chunks_mut(4096) {
         engine.process(chunk);
+    }
+    if use_cache && !engine.finish_graph_cache() {
+        drop(engine);
+        drop(buf);
+        eprintln!("invalid graph cache; rendering without it");
+        return render_inner(project, dir, opts, false);
+    }
+    if !graph_cache.rebuilt.is_empty() {
+        crate::graph::cache::trim(dir);
     }
     // drop the graph's own delay so the file starts exactly at `from`
     let frames = &buf[latency..];
@@ -184,5 +199,5 @@ pub fn render(project: &Project, dir: &Path, opts: &RenderOpts) -> Rendered {
         }
         eprintln!("engine {:.2}s, decimate {:.2}s, true-peak trim {:.2}s", (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), t2.elapsed().as_secs_f64());
     }
-    Rendered { frames, sample_rate: out_sr }
+    Rendered { frames, sample_rate: out_sr, graph_cache }
 }

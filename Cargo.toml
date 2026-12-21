@@ -32,6 +32,7 @@ libloading = "0.9.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha2 = "0.11.3"
 tower = { version = "0.5.3", features = ["util"] }
+blake3 = "1"
 
 [profile.release]
 opt-level = 3

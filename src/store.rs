@@ -50,14 +50,20 @@ impl Store {
         std::fs::create_dir_all(dir.join("audio"))?;
         std::fs::create_dir_all(dir.join("renders"))?;
         let file = dir.join("project.json");
-        let project = if file.exists() {
+        let mut project = if file.exists() {
             let text = std::fs::read_to_string(&file)?;
             serde_json::from_str::<Project>(&text).map_err(|e| anyhow!("{} is not a valid project: {e}", file.display()))?
         } else {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("project");
             Project::new(name)
         };
-        for d in project.tracks.iter().flat_map(|t| t.devices()) {
+        for d in project.tracks.iter_mut().flat_map(|t| t.devices_mut()) {
+            if d.code.is_none() {
+                d.code = crate::graph::default_code(&d.kind).map(str::to_owned);
+            }
+            if let Some(code) = &d.code {
+                crate::graph::validate(&d.kind, code).map_err(|e| anyhow!("{}: {e}", d.id))?;
+            }
             if let Some(state) = &d.state {
                 crate::clap_host::recall_patch(dir, state);
             }

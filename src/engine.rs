@@ -516,6 +516,9 @@ impl Engine {
                             inst.dev.set_zones(z);
                             inst.zones = d.zones.clone();
                         }
+                        if let Some(graph) = inst.dev.graph_mut() {
+                            graph.update(d);
+                        }
                         inst.dev.set_tempo(project.tempo);
                         for (k, v) in &d.params {
                             inst.dev.set_param(k, *v);
@@ -543,6 +546,9 @@ impl Engine {
                         None => continue,
                     },
                 };
+                if let Some(graph) = fx.dev.graph_mut() {
+                    graph.update(d);
+                }
                 for (k, v) in &d.params {
                     fx.dev.set_param(k, *v);
                 }
@@ -733,14 +739,60 @@ impl Engine {
         taps
     }
 
+    /// Only a fresh offline engine may attach tapes. Use the same input routes,
+    /// solo gates, latency compensation and summation order as block().
+    pub(crate) fn prepare_graph_cache(&mut self, play: usize, total: usize) -> crate::graph::cache::Stats {
+        let p = &self.project;
+        let Some(mut plan) = crate::graph::cache::Plan::new(&self.dir, p, self.sr, self.pos, play, total) else { return Default::default() };
+        for &i in self.levels.iter().flatten() {
+            let t = &p.tracks[i];
+            let rt = self.tracks[i].as_mut().unwrap();
+            let graph = rt.inst.as_mut().and_then(|i| i.dev.graph_mut());
+            let takes = graph.as_ref().and_then(|g| g.take_digest());
+            if let (Some(d), Some(g)) = (&t.instrument, graph) {
+                plan.attach(g, t, d, takes, None);
+            }
+            let mut input = plan.source(i, t, takes);
+            for f in &mut rt.fx {
+                if f.bypass { continue; }
+                let d = t.effects.iter().find(|d| d.id == f.id).unwrap();
+                let key = f.key.map(|j| plan.keys[j]).unwrap_or_else(|| Some(plan.silence()));
+                if let Some(g) = f.dev.graph_mut() {
+                    plan.attach(g, t, d, input, key);
+                }
+                input = plan.after(t, d, input, key);
+            }
+            plan.keys[i] = input;
+            let output = plan.output(t, input, rt.comp_delay);
+            if let Some(to) = rt.out.filter(|_| rt.out_open) { plan.feed(to, output, 1.0); }
+            for (&(to, gain), &open) in rt.sends.iter().zip(&rt.sends_open) {
+                if open { plan.feed(to, output, gain); }
+            }
+        }
+        plan.stats
+    }
+
+    pub(crate) fn finish_graph_cache(&mut self) -> bool {
+        let mut graphs = vec![];
+        for t in self.tracks.iter_mut().flatten() {
+            if let Some(g) = t.inst.as_mut().and_then(|i| i.dev.graph_mut()) { graphs.push(g); }
+            graphs.extend(t.fx.iter_mut().filter_map(|f| f.dev.graph_mut()));
+        }
+        if !graphs.iter_mut().all(|g| g.tapes_valid()) { return false; }
+        for g in graphs { g.publish(); }
+        true
+    }
+
     /// Render `out.len()` frames, advancing the transport if playing.
     pub fn process(&mut self, out: &mut [Frame]) {
         self.process_tapped(out, |_, _| {});
     }
 
-    /// Observe the post-fader buffers together so every thumbnail reflects
-    /// the same performance, even for free-running instruments.
-    pub(crate) fn process_tapped(&mut self, out: &mut [Frame], mut tap: impl FnMut(usize, &[Frame])) {
+    /// As `process`, but observe each track's post-fader buffer in project order
+    /// once per chunk. Capture a whole DAG in one performance: rerunning a
+    /// free-running plug-in once per solo would give different source signals.
+    /// Taps use the engine clock, before the final master-latency trim.
+    pub fn process_tapped(&mut self, out: &mut [Frame], mut tap: impl FnMut(usize, &[Frame])) {
         let mut done = 0;
         while done < out.len() {
             let mut n = (out.len() - done).min(CHUNK);
