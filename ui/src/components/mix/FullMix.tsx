@@ -6,7 +6,7 @@ import { onFrame, useDaw } from '../../state/store';
 import { openComment, selectionTarget, toggleMix } from '../../state/actions';
 import { seconds, type MixSession } from '../../state/mix';
 import { clamp, posText } from '../../lib/util';
-import { Timeline, clock, groupName, takeName } from './Timeline';
+import { Timeline, clock, groupMethod, groupName, takeName } from './Timeline';
 import { Vary } from './Vary';
 import './mix.css';
 
@@ -58,7 +58,8 @@ export function FullMix({ mix }: { mix: MixSession }) {
         {varying && <Vary mix={mix} slice={slice} />}
         {group && <Group className="mix-panel" gap="xs" aria-label="Mixed variations">
           <div style={{ marginRight: 'auto', minWidth: 0 }}>
-            <b>{picked < 0 ? groupName(p, group) : takeName(group, picked)}</b>
+            <b>{[groupMethod(group), picked < 0 ? groupName(p, group) : takeName(group, picked)].filter(Boolean).join(' · ')}</b>
+            {group.spec.text && <Text size="sm" style={{ overflowWrap: 'anywhere' }}>Comment: {group.spec.text}</Text>}
             <Text size="xs" c={group.error ? 'red' : 'dimmed'} role="status">{group.error || (group.status === 'pending' ? 'Agent working…' : `0 Original · 1–${group.takes.length} Takes · L Loop`)}</Text>
           </div>
           <Button size="xs" variant="default" disabled={applying} onClick={() => mix.discard()}>Discard group</Button>

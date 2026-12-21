@@ -332,7 +332,7 @@ fn deliver(url: &str, payload: &Value) -> Result<u16, String> {
 
 /// React to a comment. With `key` (the webhook receiver), an unknown comment and a wrong key
 /// look the same.
-fn react(app: &Arc<App>, id: &str, reaction: &str, key: Option<&str>, actor: &str) -> Result<JsonObject, ApiError> {
+fn react(app: &Arc<App>, id: &str, reaction: &str, key: Option<&str>, actor: &str, reply: Option<&str>) -> Result<JsonObject, ApiError> {
     let time = db::now();
     let comment = {
         let mut list = app.comments.lock().unwrap();
@@ -347,6 +347,13 @@ fn react(app: &Arc<App>, id: &str, reaction: &str, key: Option<&str>, actor: &st
         };
         if !REACTIONS.contains(&reaction) {
             return Err(ApiError::bad_request(format!("\"reaction\" must be one of: {}", REACTIONS.join(", "))));
+        }
+        // A later reaction without text must not erase the agent's answer.
+        if let Some(text) = reply.map(str::trim).filter(|s| !s.is_empty()) {
+            if text.chars().count() > 4000 {
+                return Err(ApiError::bad_request("a reply can have at most 4000 characters"));
+            }
+            c["reply"] = json!({"text":text, "by":actor, "time":time});
         }
         c["reaction"] = json!({"reaction": reaction, "by": actor, "time": time});
         without_key(c)
@@ -1061,7 +1068,7 @@ impl Api for Server {
 
     async fn react(&self, who: Who, req: Req, params: ReactParams, body: ReactionRequest) -> Result<JsonObject, ApiError> {
         let a = self.access(&who, &params.pid, &req.headers, body.actor.as_deref())?;
-        react(&self.app(&params.pid)?, &params.cid, body.reaction.as_str(), None, &a.actor)
+        react(&self.app(&params.pid)?, &params.cid, body.reaction.as_str(), None, &a.actor, body.reply.as_deref())
     }
 
     async fn react_with_key(&self, req: Req, params: ReactWithKeyParams, body: ReactionRequest) -> Result<JsonObject, ApiError> {
@@ -1071,7 +1078,7 @@ impl Api for Server {
         }
         let app = self.app(&params.pid)?;
         let actor = actor_of(&req.headers, body.actor.as_deref(), "agent");
-        react(&app, &params.cid, body.reaction.as_str(), Some(body.key.as_deref().unwrap_or("")), &actor)
+        react(&app, &params.cid, body.reaction.as_str(), Some(body.key.as_deref().unwrap_or("")), &actor, body.reply.as_deref())
     }
 
     async fn socket(&self, who: Who, params: SocketParams, request: Request) -> Response {

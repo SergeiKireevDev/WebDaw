@@ -180,6 +180,7 @@ describe('comments', () => {
       { id: 'c1', text: 'too loud', author: 'human', time: Date.now() / 1000, revision: 3, target: { kind: 'clip', label: 'Clip “bass a”', track: 'bass', clip: 'bass/a' }, reaction: null },
       { id: 'c2', text: 'fixed', author: 'claude', time: 1_600_000_000, target: undefined, reaction: { reaction: 'cleared', by: 'claude', time: 1_600_000_100 } },
       { id: 'c3', text: 'looking', author: 'human', time: 1_600_000_000, reaction: { reaction: 'eyes', by: 'claude', time: 1_600_000_050 } },
+      { id: 'c4', text: 'new vocal', author: 'human', time: 1_600_000_000, reaction: { reaction: 'eyes', by: 'pi', time: 1_600_000_051 }, reply: { by: 'pi', text: 'Which take?', time: 1_600_000_051 } },
     ];
     await loadSong(); await A.fetchComments();
   });
@@ -188,6 +189,8 @@ describe('comments', () => {
     (await btn(/Comments/)).click();
     await until(() => document.body.textContent!.includes('too loud'));
     expect(document.body.textContent).toContain('👀 claude');
+    expect(document.body.textContent).toContain('Which take?');
+    expect(document.body.textContent).toContain('Replied');
     expect(document.body.textContent).toContain('✓ claude');
     expect(document.body.textContent).toContain('sent');
     (await btn(/Clip “bass a”/)).click();

@@ -66,6 +66,7 @@ export interface CommentContext {
 export interface Comment {
   id: string; text: string; author: string; time: number; revision?: number;
   target?: CommentTarget; context?: CommentContext; reaction?: Reaction | null;
+  reply?: { text: string; by: string; time: number };
 }
 
 export interface Peaks { seconds: number; peaks: number[] }

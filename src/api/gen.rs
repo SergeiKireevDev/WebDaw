@@ -393,7 +393,7 @@ pub struct NoteRequest {
     pub on: Option<bool>,
 }
 
-/// A range in quarter-note beats and the sources to vary. Choose tone, melody or both.
+/// A range in quarter-note beats and the sources to vary. Agent comments use tone=false and melody=false with nonempty text. Local generation requires tone, melody or both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SliceSpec {
     pub revision: i64,
@@ -407,6 +407,7 @@ pub struct SliceSpec {
     /// Send a mix_branch webhook instead of generating locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<bool>,
+    /// Musician's instruction for independent proposals. Not a request to edit the live song.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
@@ -441,7 +442,7 @@ pub struct SliceTake {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SliceBranch {
     pub id: String,
-    /// A range in quarter-note beats and the sources to vary. Choose tone, melody or both.
+    /// A range in quarter-note beats and the sources to vary. Agent comments use tone=false and melody=false with nonempty text. Local generation requires tone, melody or both.
     pub spec: SliceSpec,
     pub status: SliceBranchStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,7 +470,7 @@ pub struct BranchProposals {
     /// Report failure instead of supplying takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Each item needs a short name and only the requested fields — eq (three gains in ±12 dB) and/or steps (1–128 pitch offsets from -8 to 8). No commands.
+    /// Each item needs a short name. For comments choose the requested changes: eq (three gains in ±12 dB), steps (1–128 pitch offsets from -8 to 8), or clips (complete selected audio clips only; each needs clip ID in clip and optionally gain_db, transpose, stretch, offset or a new WAV path in audio/branches/<branch-id>/). No commands. Report an error if unable to follow the comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes: Option<Vec<JsonObject>>,
 }
@@ -524,6 +525,9 @@ impl ReactionRequestReaction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReactionRequest {
     pub reaction: ReactionRequestReaction,
+    /// Optional plain-text answer or question. Use eyes to leave a question open, cleared when handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
     /// The comment's own key (keyed endpoint only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

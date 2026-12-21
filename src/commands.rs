@@ -6,7 +6,7 @@ use crate::time::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-mod variation;
+pub(crate) mod variation;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct FieldDoc {
@@ -175,7 +175,7 @@ pub fn command_docs() -> Vec<CommandDoc> {
             f("melody", "bool", false, "Change pitched instrument notes, not drum pads or audio"),
             f("variant", "integer", true, "Variation 1..8"),
             f("seed", "integer", false, "Repeatable batch seed (default 0)"),
-            f("idea", "object", false, "Agent recipe: eq [low,mid,high] dB (-12..12), steps array of pitch-collection offsets (-8..8); include just the requested changes"),
+            f("idea", "object", false, "Agent proposal: eq [low,mid,high] dB, steps (pitch offsets), or clips [{clip, path?, gain_db?, transpose?, offset?, stretch?}] for complete selected audio clips. With tone and melody off, the proposal determines what changes."),
         ], r#"{"cmd":"vary_slice","from":0,"to":4,"tracks":["lead"],"tone":true,"melody":true,"variant":1}"#),
         c("set_automation", "Set an automation lane on a track (replaces the lane). Values ramp linearly between points.", vec![
             f("track", "id", true, "Track id"),

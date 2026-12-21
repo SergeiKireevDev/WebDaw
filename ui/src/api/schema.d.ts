@@ -1042,7 +1042,7 @@ export interface components {
                 [key: string]: unknown;
             };
         };
-        /** @description A range in quarter-note beats and the sources to vary. Choose tone, melody or both. */
+        /** @description A range in quarter-note beats and the sources to vary. Agent comments use tone=false and melody=false with nonempty text. Local generation requires tone, melody or both. */
         SliceSpec: {
             revision: number;
             from: number;
@@ -1057,6 +1057,7 @@ export interface components {
              * @default true
              */
             agent: boolean;
+            /** @description Musician's instruction for independent proposals. Not a request to edit the live song. */
             text?: string;
         };
         SliceTake: {
@@ -1083,7 +1084,7 @@ export interface components {
             key: string;
             /** @description Report failure instead of supplying takes. */
             error?: string;
-            /** @description Each item needs a short name and only the requested fields — eq (three gains in ±12 dB) and/or steps (1–128 pitch offsets from -8 to 8). No commands. */
+            /** @description Each item needs a short name. For comments choose the requested changes: eq (three gains in ±12 dB), steps (1–128 pitch offsets from -8 to 8), or clips (complete selected audio clips only; each needs clip ID in clip and optionally gain_db, transpose, stretch, offset or a new WAV path in audio/branches/<branch-id>/). No commands. Report an error if unable to follow the comment. */
             takes?: {
                 [key: string]: unknown;
             }[];
@@ -1118,6 +1119,8 @@ export interface components {
         ReactionRequest: {
             /** @enum {string} */
             reaction: "eyes" | "cleared";
+            /** @description Optional plain-text answer or question. Use eyes to leave a question open, cleared when handled. */
+            reply?: string;
             /** @description The comment's own key (keyed endpoint only). */
             key?: string;
             actor?: string;

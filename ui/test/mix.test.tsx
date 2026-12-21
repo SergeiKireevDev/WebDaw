@@ -38,6 +38,20 @@ beforeEach(async () => {
   await tick();
 });
 
+test('the waveform lets vertical swipes scroll without losing the horizontal touch selection', async () => {
+  expect(getComputedStyle(wave()).touchAction).toBe('pan-y');
+  const touch = { pointerType: 'touch' };
+  await drag(wave(), atBeat(4), atBeat(8), touch);
+  expect(state().slice).toEqual([4 * PPQ, 8 * PPQ]);
+  // When the browser takes over a vertical pan it cancels the tentative drag.
+  const start = atBeat(12), end = { x: start.x + 5, y: start.y - 20 };
+  pointer('pointerdown', start, touch, wave());
+  pointer('pointermove', end, touch, wave());
+  pointer('pointercancel', end, touch, wave());
+  await tick();
+  expect(state().slice).toEqual([4 * PPQ, 8 * PPQ]);
+});
+
 test('drag, resize, zoom, exact slice comment and private playback survive a revision', async () => {
   const shared = { ...live.transport };
   pointer('pointermove', atBeat(2), {}, wave());
@@ -113,11 +127,27 @@ test('Vary auto-loops; solo, multi-solo and local comparisons are private and ca
 
 test('agent jobs finish out of order without moving an unrelated selection', async () => {
   for (const a of [0, 4]) {
-    await select(a, a + 3); await press('Vary…'); await press('Solo Drums'); await press('Ask agent');
+    await select(a, a + 3); await press('Vary…'); await press('Solo Drums');
+    const tone = document.querySelector<HTMLInputElement>('.mix-panel input[type=checkbox]')!;
+    expect(tone.checked).toBe(false);
+    expect((await button('Ask agent')).disabled).toBe(true);
+    if (a === 0) {
+      const field = document.querySelector<HTMLTextAreaElement>('.mix-panel textarea')!;
+      expect(field.labels![0].textContent).toBe('Comment');
+      const input = (value: string) => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      input('   '); await tick(); expect((await button('Ask agent')).disabled).toBe(true);
+      input('Replace the kick with a new drum recording');
+    } else tone.click();
+    await tick(); await press('Ask agent');
   }
   await select(12, 14);
   expect(server.branches).toHaveLength(2);
   const [first, second] = server.branches;
+  expect(first.spec).toMatchObject({ tone: false, melody: false, tracks: ['drums'], text: 'Replace the kick with a new drum recording', agent: true, count: 4 });
+  expect(second.spec).toMatchObject({ tone: true, melody: false, text: '', agent: true });
   second.status = 'ready'; second.takes = [{ name: 'Glass', command: { variant: 1 } }];
   server.emit({ type: 'branches' }); await until(() => takes().length === 1);
   expect(state().slice).toEqual([12 * PPQ, 14 * PPQ]);

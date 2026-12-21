@@ -22,11 +22,16 @@ function Item({ c, after }: { c: Comment; after?: () => void }) {
   return (
     <Box p="xs" style={{ borderBottom: '1px solid var(--line)', opacity: cleared ? 0.55 : 1 }}>
       <Group gap={6} mb={4}>
-        <State r={c.reaction} />
+        {c.reply && !cleared ? <Badge size="xs" variant="light" color="cyan">Replied</Badge> : <State r={c.reaction} />}
         <ActorBadge actor={c.author} title={`Written by ${c.author}`} />
         <Text size="xs" c="dimmed" title={c.revision ? `Made on revision ${c.revision} of the song` : undefined}>{when(c.time)}</Text>
       </Group>
       <Text size="sm" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{c.text}</Text>
+      {c.reply && <Box mt="xs" pl="xs" style={{ borderLeft: '2px solid var(--cyan)' }}>
+        <Group gap={6} mb={4}><ActorBadge actor={c.reply.by} title={`Reply from ${c.reply.by}`} />
+          <Text size="xs" c="dimmed">{when(c.reply.time)}</Text></Group>
+        <Text size="sm" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{c.reply.text}</Text>
+      </Box>}
       <Anchor component="button" size="xs" c="cyan.3" mt={4} ta="left" onClick={() => { showComment(c); after?.(); }}
         title="Go back to what this comment was about: the track and clip that were selected, the loop, the playhead and the tab">
         <Group gap={4} wrap="nowrap" align="flex-start"><IconCornerDownRight size={13} style={{ flex: 'none', marginTop: 2 }} /><span>{c.target?.label || 'Show where it was made'}</span></Group>

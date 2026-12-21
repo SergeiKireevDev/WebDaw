@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from 'zustand';
-import { ActionIcon, Button, Checkbox, Group, Text, TextInput } from '@mantine/core';
+import { ActionIcon, Button, Checkbox, Group, Text, Textarea } from '@mantine/core';
 import { IconX } from '@tabler/icons-react';
 import { errMsg } from '../../lib/ui';
 import type { Clip, Track } from '../../lib/types';
@@ -44,7 +44,10 @@ export function Vary({ mix, slice }: { mix: MixSession; slice: Range }) {
   const p = useDaw(s => s.project!);
   const solo = useStore(mix.state, s => s.solo), connected = useStore(mix.state, s => s.agent);
   const [agent, setAgent] = useState(connected), [text, setText] = useState('');
-  const [tone, setTone] = useState(true), [melody, setMelody] = useState(false), [count, setCount] = useState(4);
+  const [localTone, setLocalTone] = useState(true), [agentTone, setAgentTone] = useState(false);
+  const [melody, setMelody] = useState(false), [count, setCount] = useState(4);
+  const tone = agent ? agentTone : localTone;
+  const comment = agent ? text.trim() : '';
   const [maps, setMaps] = useState<Sources>(), [error, setError] = useState(''), [busy, setBusy] = useState(false);
   const panel = useRef<HTMLElement>(null);
   useEffect(() => { setAgent(connected); }, [connected]);
@@ -66,17 +69,19 @@ export function Vary({ mix, slice }: { mix: MixSession; slice: Range }) {
   const active = all.filter(t => maps && Object.hasOwn(maps, t.id)), quiet = all.filter(t => !active.includes(t));
   const selected = active.filter(t => solo.includes(t.id) && t.clips.some(c => !c.muted && c.start < slice[1] && c.start + c.length > slice[0]));
   const pitched = selected.filter(t => t.instrument && t.instrument.kind !== 'drums' && t.clips.some(c => !c.muted && hasNote(c, slice)));
-  const tracks = (tone ? selected : pitched).map(t => t.id);
+  const changeNotes = melody && pitched.length > 0;
+  // A comment can target audio, including a mixed audio + MIDI selection.
+  const tracks = (comment || tone ? selected : pitched).map(t => t.id);
   const missing = !maps ? 'Finding active instruments…' : !active.length ? 'No active instruments here. Try a different slice.'
     : !solo.length ? 'Click waveforms to solo one or more instruments together. Clear to hear the full mix.'
     : !selected.length ? 'Only tails are audible. Include a clip to vary it.'
-    : !tone && !(melody && pitched.length) ? 'Choose Tone, Melody or both.'
+    : !comment && !tone && !changeNotes ? (agent ? 'Write a comment or choose Tone or Melody.' : 'Choose Tone, Melody or both.')
     : tone && slice[1] - slice[0] < 3 ? 'Select at least three ticks to vary tone.'
     : agent && !connected ? 'Connect an agent webhook first.' : '';
   const generate = async () => {
     setBusy(true);
     await mix.generate({ revision: p.revision, from: slice[0] / PPQ, to: slice[1] / PPQ, tracks, tone,
-      melody: melody && pitched.length > 0, count, agent, text: agent ? text : '' });
+      melody: changeNotes, count, agent, text: comment });
     setBusy(false);
   };
   return <section ref={panel} aria-label="Vary slice" className="mix-panel">
@@ -97,17 +102,19 @@ export function Vary({ mix, slice }: { mix: MixSession; slice: Range }) {
       <label>Generate with <select value={agent ? 'agent' : 'local'} onChange={e => setAgent(e.target.value === 'agent')}>
         <option value="agent">Agent · webhook</option><option value="local">Local</option>
       </select></label>
-      {agent && <TextInput size="xs" style={{ flex: '1 1 200px' }} aria-label="Direction for the agent" placeholder="Direction for the agent (optional)" maxLength={2000} value={text} onChange={e => setText(e.currentTarget.value)} />}
+      {agent && <Text size="xs" c="dimmed">Describe the change. Tone and Melody are optional.</Text>}
       {!connected && <Button variant="subtle" size="compact-xs" onClick={async () => { await setWebhook(); await mix.refresh(); }}>Connect agent…</Button>}
     </Group>
+    {agent && <Textarea mt="xs" size="sm" label="Comment" placeholder="What should change in these takes?" autosize minRows={2} maxRows={6}
+      maxLength={2000} value={text} onChange={e => setText(e.currentTarget.value)} />}
     <Group mt="sm" gap="md">
-      <Checkbox size="sm" label="Tone" checked={tone} onChange={e => setTone(e.currentTarget.checked)} />
-      <Checkbox size="sm" label="Melody" disabled={!pitched.length} checked={melody && pitched.length > 0} onChange={e => setMelody(e.currentTarget.checked)} />
+      <Checkbox size="sm" label="Tone" checked={tone} onChange={e => (agent ? setAgentTone : setLocalTone)(e.currentTarget.checked)} />
+      <Checkbox size="sm" label="Melody" disabled={!pitched.length} checked={changeNotes} onChange={e => setMelody(e.currentTarget.checked)} />
       <label>Variations <select value={count} onChange={e => setCount(+e.target.value)}>
         {Array.from({ length: 8 }, (_, i) => <option key={i}>{i + 1}</option>)}
       </select></label>
       <Button ml="auto" size="sm" disabled={!!missing || busy} onClick={generate}>{agent ? 'Ask agent' : 'Generate locally'}</Button>
     </Group>
-    <Text size="xs" c={error ? 'red' : 'dimmed'} mt="xs">{error || missing || 'Tone shapes the sound with EQ. Melody changes complete pitched notes, keeping drums, audio and notes across the edges intact.'}</Text>
+    <Text size="xs" c={error ? 'red' : 'dimmed'} mt="xs">{error || missing || (comment ? 'The agent proposes takes. Nothing changes until you apply one.' : 'Tone shapes the sound with EQ. Melody changes complete pitched notes, not recorded audio.')}</Text>
   </section>;
 }

@@ -17,6 +17,17 @@ export const clock = (s: number) => {
 const tones = ['Warm', 'Bright', 'Presence', 'Hollow', 'Radio', 'Round', 'Air', 'Velvet'];
 const melodies = ['Lift', 'Fall', 'Arch', 'Dip', 'Leap', 'Return', 'Cascade', 'Climb'];
 export const groupName = (p: Project, g: Branch) => g.spec.tracks.map(id => p.tracks.find(t => t.id === id)?.name || id).join(', ');
+// Describe the returned material, not just what was requested.
+export function groupMethod(g: Branch) {
+  const methods = new Set<string>();
+  for (const { command } of g.takes) {
+    const idea = command.idea as { eq?: number[]; steps?: number[]; clips?: { path?: string }[] } | undefined;
+    if (idea?.clips?.length) methods.add(idea.clips.some(c => c.path) ? 'New audio' : 'Clip edit');
+    if (idea?.eq || command.tone) methods.add('EQ');
+    if (idea?.steps || command.melody) methods.add('Melody');
+  }
+  return [...methods].join(' + ');
+}
 export const takeName = (g: Branch, i: number) => g.takes[i].name || [g.spec.tone && tones[i], g.spec.melody && melodies[i]].filter(Boolean).join(' · ');
 const fraction = (t: number, [a, b]: Range) => (t - a) / (b - a);
 
@@ -64,7 +75,8 @@ function Forks({ mix, width, p }: { mix: MixSession; width: number; p: Project }
     const bottom = y + 42 + g.takes.length * 43;
     lanes.push({ left, right: left + box, bottom }); height = Math.max(height, bottom);
     const ink = current ? 'var(--accent)' : ['var(--ok)', 'var(--cyan)', 'var(--warn)', 'var(--accent)'][i % 4];
-    const name = groupName(p, g), status = g.status === 'ready' ? `${g.takes.length} ready` : g.status === 'pending' ? 'Agent working…' : 'Failed';
+    const name = groupName(p, g), method = groupMethod(g);
+    const status = g.status === 'ready' ? `${g.takes.length} ready` : g.status === 'pending' ? 'Agent working…' : 'Failed';
     const tw = Math.min(width, Math.max(40, span - 18));
     const path = `M${l},0 V${y + 16} H${r} V0 ` + g.takes.map((_, j) => {
       const at = y + 56 + j * 43, dx = Math.min(14, span / 2);
@@ -78,7 +90,7 @@ function Forks({ mix, width, p }: { mix: MixSession; width: number; p: Project }
       <svg aria-hidden><path d={path} /><path d={`M${l},0 H${r}`} strokeWidth={5} /></svg>
       <button className="mix-fork-label" style={{ left, top: y + 6, width: box }} onClick={select}
         title={`${posText(p, range[0])} – ${posText(p, range[1])} · ${name} · ${g.spec.text || status}`}>
-        <span>{name}</span> <b>{status}</b>
+        <span>{method ? `${method} · ` : ''}{name}</span> <b>{status}</b>
       </button>
       {g.takes.map((_, j) => {
         const title = takeName(g, j), active = current && picked === j;
@@ -162,8 +174,9 @@ export function Timeline({ mix, snap }: { mix: MixSession; snap: string }) {
       if (c.context?.tab !== 'mix' || c.target?.kind !== 'range' || c.target.from == null) return null;
       const x = fraction(c.target.from * PPQ, view); if (!(x >= 0 && x < 1)) return null;
       return <button key={c.id} className="mix-note" style={{ left: `min(${x * 100}%, calc(100% - 25px))` }}
-        title={c.text} aria-label={`Slice comment: ${c.text}`} onClick={() => { showComment(c); toast(c.text); }}>
-        {c.reaction?.reaction === 'cleared' ? '✓' : '…'}
+        title={c.reply ? `${c.text}\n${c.reply.by}: ${c.reply.text}` : c.text} aria-label={`Slice comment: ${c.text}`}
+        onClick={() => { showComment(c); toast(c.reply ? `${c.reply.by}: ${c.reply.text}` : c.text); }}>
+        {c.reaction?.reaction === 'cleared' ? '✓' : c.reply ? '↩' : '…'}
       </button>;
     })}
     <Forks mix={mix} p={p} width={width} />

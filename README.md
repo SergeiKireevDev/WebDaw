@@ -203,13 +203,18 @@ buttons show the signal in that slice, active sources first. Click one or severa
 and target them, or **Clear** to hear the mix again. Playback, seeking, loops and solos are
 private to this browser. The shared transport and saved mixer stay put.
 
-Choose **Tone** for automated EQ, **Melody** for complete pitched notes inside the selection,
-or both. Generate locally or ask the project's webhook for 1–8 alternatives (four by default).
-Keep working elsewhere while the agent runs. Click the forks below the waveform to audition
-each take in the mix. **Space** plays or pauses, **L** loops, **0** returns to the original and
-**1–8** switch takes. **Apply variation** writes editable notes and automation as one undoable
-edit, only if the previewed revision still matches. Other forks stay available. Discarding a
-fork cancels its callback without changing the song.
+With **Agent · webhook**, type what should change in **Comment**. **Tone** (automated EQ)
+and **Melody** (complete pitched notes) start unchecked. A comment alone is enough. You can
+also check either or both options, with or without a comment. **Local** uses those options
+without an agent. The separate **Comment…** action sends one request to the editing agent;
+it doesn't generate takes.
+
+Request 1–8 alternatives (four by default). Keep working while the agent runs. Each fork shows
+what actually came back, such as **New audio** or **EQ**. Click to audition in the mix.
+**Space** plays or pauses, **L** loops, **0** returns to the original and **1–8** switch takes.
+**Apply variation** writes editable clips, notes and automation as one undoable edit, only if the
+previewed revision still matches. Other forks stay available. Discarding a fork cancels its
+callback without changing the song.
 
 The overview is mapped once on opening; **Refresh waveform** rebuilds it. Edits invalidate
 cached audio, not the selection or the whole map. The monitor streams native-rate audio and
@@ -220,9 +225,15 @@ long effect tails and free-running instruments can differ from an export. No pre
 
 The project's existing webhook receives `mix_branch` events separately from `comment` events.
 The receiver posts `{"key":"…","takes":[…]}` to `callback.url` with `callback.key`. Each take
-has a short `name` and only the requested fields: `eq` (low, mid and high gains in ±12 dB)
-and/or `steps` (1–128 offsets from −8 to 8 in the source pitch collection). The key cannot edit
-the song, select other tracks or complete another job. Pending and completed branches live in
+has a short `name` and the relevant fields: `eq` (low, mid and high gains in ±12 dB),
+`steps` (1–128 offsets from −8 to 8 in the source pitch collection) or `clips`. A comment in
+`text` is the primary instruction. If it cannot be fulfilled, send `error` instead of unrelated
+takes. A clip change identifies a whole selected audio clip by `clip` ID and can set `gain_db`,
+`transpose`, `stretch`, `offset` or a replacement `path`. A trusted local worker can stage new
+WAVs under `audio/branches/<branch-id>/` in the project (set `BRIDGE_DATA` to the server's data
+directory for a local bridge). Replacements retain timing, fades and routing, and default to
+natural speed and pitch with zero offset and unity gain. The callback key cannot edit the
+song, select other tracks or complete another job. Pending and completed branches live in
 `.mix-branches.json` beside the project, outside its edit history. See `/docs/api/` for the
 project-scoped `branches` and `mix-preview` endpoints.
 

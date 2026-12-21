@@ -135,7 +135,9 @@ export function connect() {
     } else if (ev.type === 'reaction') {
       const c = ev.comment as Comment, r = c.reaction!, said = c.text.length > 80 ? c.text.slice(0, 80) + '…' : c.text;
       gotComment(c);
-      toast(r.reaction === 'eyes'
+      toast(c.reply && c.reply.time === r.time && c.reply.by === r.by
+        ? h(Fragment, null, h('b', null, r.by), ` replied: ${c.reply.text.slice(0, 180)}${c.reply.text.length > 180 ? '…' : ''}`)
+        : r.reaction === 'eyes'
         ? h(Fragment, null, '👀 ', h('b', null, r.by), ` is looking at the comment “${said}”`)
         : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”`), 'agent', 7000);
     } else if (ev.type === 'render') {
