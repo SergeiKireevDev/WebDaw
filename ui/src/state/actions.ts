@@ -136,11 +136,11 @@ export function connect() {
     } else if (ev.type === 'reaction') {
       const c = ev.comment as Comment, r = c.reaction!, said = c.text.length > 80 ? c.text.slice(0, 80) + '…' : c.text;
       gotComment(c);
-      toast(c.reply && c.reply.time === r.time && c.reply.by === r.by
-        ? h(Fragment, null, h('b', null, r.by), ` replied: ${c.reply.text.slice(0, 180)}${c.reply.text.length > 180 ? '…' : ''}`)
-        : r.reaction === 'eyes'
-        ? h(Fragment, null, '👀 ', h('b', null, r.by), ` is looking at the comment “${said}”`)
-        : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”`), 'agent', 7000);
+      const answer = c.reply && c.reply.time === r.time && c.reply.by === r.by ? c.reply.text : '';
+      const excerpt = answer ? `: ${answer.slice(0, 180)}${answer.length > 180 ? '…' : ''}` : '';
+      toast(r.reaction === 'eyes'
+        ? h(Fragment, null, '👀 ', h('b', null, r.by), answer ? ` replied to the comment “${said}”${excerpt}` : ` is looking at the comment “${said}”`)
+        : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”${answer ? ' and replied' + excerpt : ''}`), 'agent', 7000);
     } else if (ev.type === 'render') {
       const url = `${renderUrl(ev.url, ev.file)}?t=${Date.now()}`;
       toast(h('div', null,

@@ -204,7 +204,8 @@ describe('comments', () => {
     set({ commentsOpen: true });
     await renderUI(<CommentsSide />);
     await until(() => document.querySelector('.comment-reply'));
-    expect(document.querySelector('.comment-reply')!.textContent).toContain('Lowered the bass by 3 dB.');
+    const replies = [...document.querySelectorAll('.comment-reply')].map((el) => el.textContent);
+    expect(replies).toEqual([expect.stringContaining('Which take?'), expect.stringContaining('Lowered the bass by 3 dB.')]);
     // only a comment with a checkpoint can be reverted
     expect([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Revert').length).toBe(1);
     const dialogButton = (label: string) => until(() => [...document.querySelectorAll<HTMLElement>('.mantine-Modal-content button')].find((b) => b.textContent === label));
