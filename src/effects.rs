@@ -13,6 +13,7 @@ pub struct FxCtx<'a> {
 }
 
 pub trait Effect: Send + Sync {
+    fn graph_mut(&mut self) -> Option<&mut crate::graph::Graph> { None }
     fn set_param(&mut self, name: &str, v: f64);
     fn process(&mut self, buf: &mut [Frame], ctx: &FxCtx);
     /// Processing delay in samples, reported for latency compensation.
@@ -33,6 +34,7 @@ pub fn create_effect(kind: &str, sr: f64) -> Option<Box<dyn Effect>> {
         return crate::clap_host::create_effect(kind, sr);
     }
     Some(match kind {
+        "graph_fx" => Box::new(crate::graph::Graph::new(sr, true)),
         "eq" => Box::new(Eq::new(sr)),
         "compressor" => Box::new(Compressor::new(sr)),
         "reverb" => Box::new(Reverb::new(sr)),

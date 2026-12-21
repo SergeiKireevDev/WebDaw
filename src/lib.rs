@@ -7,6 +7,7 @@ pub mod devices;
 pub mod dsp;
 pub mod effects;
 pub mod engine;
+pub mod graph;
 pub mod image;
 pub mod instruments;
 pub mod model;

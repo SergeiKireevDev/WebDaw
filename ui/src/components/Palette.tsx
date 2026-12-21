@@ -6,8 +6,8 @@ import { Spotlight, type SpotlightActionData } from '@mantine/spotlight';
 import { IconSearch } from '@tabler/icons-react';
 import { get, set, useDaw } from '../state/store';
 import {
-  addTrack, transportCall, cmd, copyClip, doRender, duplicateClip, enableMidi, findClip, importAudio, openComment, pasteClip, play, redo, selectionTarget,
-  setCommentsOpen, setTab, setWebhook, splitClip, stop, toggleClipMute, toggleLoop, toggleRecord, track, undo, zoomToFit, arrangeWidth,
+  addTrack, transportCall, cmd, copyClip, doRender, duplicateClip, enableMidi, findClip, importAudio, openComment, pasteClip, togglePlay, redo, selectionTarget,
+  setCommentsOpen, setTab, setWebhook, splitClip, toggleClipMute, toggleLoop, toggleRecord, track, undo, zoomToFit, arrangeWidth,
 } from '../state/actions';
 import { errMsg, toast } from '../lib/ui';
 
@@ -16,7 +16,7 @@ type A = { name: string; hint?: string; group?: string; run: () => unknown };
 function actions(): A[] {
   const s = get();
   const a: A[] = [
-    { name: 'Play / stop', hint: 'Space', run: () => (s.playing ? stop() : play()) },
+    { name: 'Play / stop', hint: 'Space', run: togglePlay },
     { name: 'Render song to WAV', run: doRender },
     { name: 'Undo', hint: 'Ctrl+Z', run: () => undo(false) }, { name: 'Redo', hint: 'Ctrl+Shift+Z', run: redo },
     { name: 'Toggle loop', run: toggleLoop },

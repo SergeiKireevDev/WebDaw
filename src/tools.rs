@@ -342,7 +342,8 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
             );
             let url = format!("{}/renders/{file}", app.base);
             app.emit(json!({"type": "render", "file": file, "url": url, "actor": actor}));
-            Ok(ToolOut { text, json: Some(json!({"file": file, "url": url, "path": dir.join(&file).display().to_string(), "seconds": elapsed, "analysis": a})), image: None })
+            let text = text + &r.graph_cache.summary();
+            Ok(ToolOut { text, json: Some(json!({"file": file, "url": url, "path": dir.join(&file).display().to_string(), "seconds": elapsed, "analysis": a, "graph_cache": r.graph_cache})), image: None })
         }
         "analyze" => {
             let p = app.project();

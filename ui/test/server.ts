@@ -46,6 +46,7 @@ export class FakeServer {
   commands: Record<string, any>[] = [];
   calls: Call[] = [];
   comments: Comment[] = [];
+  branches: import('../src/api/client').Schemas['SliceBranch'][] = [];
   history: HistoryEntry[] = [{ revision: 6, actor: 'human', label: 'Add track', time: 1_800_000_000 }, { revision: 7, actor: 'claude', label: 'Set tempo', time: 1_800_000_100 }];
   webhook: string | null = 'https://hooks.example.com/secret/abc';
   /** Next responses to fail, by path prefix (full path, e.g. `${SONG}/transport`): status and message. */
@@ -193,7 +194,36 @@ export class FakeServer {
   }
 
   private song(sub: string, method: string, body: any, u: URL, json: (d: unknown, s?: number) => Response, err: (s: number, e: string) => Response): Response {
+    const branch = /^\/branches\/([^/]+)\/(apply|discard)$/.exec(sub);
+    if (branch) {
+      this.branches = this.branches.filter(g => g.id !== branch[1]);
+      if (branch[2] === 'discard') return json(null, 204);
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json({ revision: this.project.revision });
+    }
+    const revert = /^\/comments\/([^/]+)\/revert$/.exec(sub);
+    if (revert && method === 'POST') {
+      const c = this.comments.find((x) => x.id === revert[1]);
+      if (!c?.checkpoint) return err(404, 'this comment has no checkpoint');
+      c.reverted = { by: 'human', time: 1_800_000_300, revision: this.project.revision + 1 };
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json(c);
+    }
     switch (sub) {
+      case '/mix-preview': {
+        const frames = Math.round((body.to - body.from) * 24000);
+        const headers = { 'x-mix-mode': body.mode, 'x-mix-frames': String(frames), 'x-sample-rate': '48000' };
+        if (body.mode === 'sources') return new Response(JSON.stringify({ bass: [0, 20, 255], drums: [255, 0, 0] }), { headers });
+        const data = body.mode === 'peaks' ? new Float32Array(Math.ceil(frames / 128)) : new Float32Array(frames * 2);
+        data.fill(body.variation ? body.variation.variant / 10 : 0.05);
+        return new Response(data, { headers });
+      }
+      case '/branches': {
+        if (method === 'GET') return json({ agent: !!this.webhook, groups: this.branches });
+        const g = { id: 'group' + ++this.seq, spec: body, status: body.agent ? 'pending' as const : 'ready' as const,
+          takes: body.agent ? [] : Array.from({ length: body.count }, (_, i) => ({ command: { cmd: 'vary_slice', variant: i + 1 } })) };
+        this.branches.push(g); return json(g);
+      }
       case '/state': return json({ project: this.project, can_undo: this.canUndo, can_redo: this.canRedo, transport: this.transport });
       case '/history': return json({ history: this.history, can_undo: this.canUndo, can_redo: this.canRedo });
       case '/comments': {

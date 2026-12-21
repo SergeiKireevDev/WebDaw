@@ -172,6 +172,7 @@ struct RtTrack {
     gain_init: bool,
     comp: [DelayLine; 2],
     comp_delay: usize,
+    output_latency: usize,
     peak: [f64; 2],
     out: Option<usize>,
     sends: Vec<(usize, f64)>,
@@ -314,6 +315,38 @@ impl Engine {
         self.flush_notes();
     }
 
+    /// Start a fresh monitor engine near the selection. Chase notes already
+    /// held at this sample; ordinary playback will deliver later onsets. Use
+    /// the last loop iteration for each note, not a walk from the first bar.
+    pub(crate) fn cue_preview(&mut self, frame: usize) {
+        self.pos = frame as i64;
+        if frame == 0 {
+            return;
+        }
+        let spt = self.samples_per_tick();
+        let sample = |tick: i64| (tick as f64 * spt).round() as i64;
+        let last_tick = ((frame as f64 - 0.5) / spt).ceil() as i64 - 1;
+        for (pt, rt) in self.project.tracks.iter().zip(&mut self.tracks) {
+            let Some(rt) = rt else { continue };
+            let Some(inst) = &mut rt.inst else { continue };
+            for c in pt.clips.iter().filter(|c| !c.muted && c.start <= last_tick && c.start + c.length > last_tick) {
+                let period = c.loop_length.filter(|&len| len > 0).unwrap_or(c.length);
+                for note in &c.notes {
+                    let first = c.start + note.start;
+                    if note.start >= period || first > last_tick {
+                        continue;
+                    }
+                    let on = first + (last_tick - first) / period * period;
+                    let off = sample((on + note.length).min(c.start + c.length));
+                    if sample(on) < self.pos && self.pos < off {
+                        inst.dev.note_on(note.pitch, note.velocity.max(1));
+                        rt.pending_off.push((off, note.pitch));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         if self.playing && !playing {
             self.flush_notes();
@@ -438,6 +471,7 @@ impl Engine {
                     gain_init: false,
                     comp: [DelayLine::new(2), DelayLine::new(2)],
                     comp_delay: 0,
+                    output_latency: 0,
                     peak: [0.0; 2],
                     out: None,
                     sends: vec![],
@@ -482,6 +516,9 @@ impl Engine {
                             inst.dev.set_zones(z);
                             inst.zones = d.zones.clone();
                         }
+                        if let Some(graph) = inst.dev.graph_mut() {
+                            graph.update(d);
+                        }
                         inst.dev.set_tempo(project.tempo);
                         for (k, v) in &d.params {
                             inst.dev.set_param(k, *v);
@@ -509,6 +546,9 @@ impl Engine {
                         None => continue,
                     },
                 };
+                if let Some(graph) = fx.dev.graph_mut() {
+                    graph.update(d);
+                }
                 for (k, v) in &d.params {
                     fx.dev.set_param(k, *v);
                 }
@@ -658,6 +698,7 @@ impl Engine {
                 Some(o) => max_in[o].saturating_sub(acc[i]),
                 None => 0,
             };
+            t.output_latency = acc[i] + want;
             if want != t.comp_delay {
                 t.comp_delay = want;
                 t.comp = [DelayLine::new(want + 2), DelayLine::new(want + 2)];
@@ -666,8 +707,92 @@ impl Engine {
         self.total_latency = acc.get(self.master).copied().unwrap_or(0);
     }
 
+    /// Restrict only this monitor's output and sends. Keep the saved solo
+    /// gates, buses and pre-fader sidechain keys intact, even for excluded tracks.
+    pub(crate) fn isolate_sources(&mut self, ids: &[String]) {
+        if ids.is_empty() { return; }
+        for (pt, rt) in self.project.tracks.iter().zip(&mut self.tracks) {
+            if matches!(pt.kind, TrackKind::Instrument | TrackKind::Audio) && !ids.contains(&pt.id) {
+                if let Some(t) = rt {
+                    t.out_open = false;
+                    t.sends_open.fill(false);
+                }
+            }
+        }
+    }
+
+    /// Latency of each post-fader tap that has an open path to the master.
+    /// A track feeding only a muted bus or a closed solo route isn't audible.
+    pub(crate) fn source_taps(&self) -> Vec<Option<usize>> {
+        let mut open = vec![false; self.tracks.len()];
+        let mut taps = vec![None; self.tracks.len()];
+        for &i in self.order.iter().rev() {
+            let t = self.tracks[i].as_ref().unwrap();
+            let pt = &self.project.tracks[i];
+            open[i] = !pt.mute && (i == self.master
+                || (t.out_open && t.out.is_some_and(|j| open[j]))
+                || t.sends.iter().zip(&t.sends_open).any(|(&(j, gain), &gate)| gate && gain > 0.0 && open[j]));
+            if open[i] && matches!(pt.kind, TrackKind::Instrument | TrackKind::Audio) {
+                taps[i] = Some(t.output_latency);
+            }
+        }
+        taps
+    }
+
+    /// Only a fresh offline engine may attach tapes. Use the same input routes,
+    /// solo gates, latency compensation and summation order as block().
+    pub(crate) fn prepare_graph_cache(&mut self, play: usize, total: usize) -> crate::graph::cache::Stats {
+        let p = &self.project;
+        let Some(mut plan) = crate::graph::cache::Plan::new(&self.dir, p, self.sr, self.pos, play, total) else { return Default::default() };
+        for &i in self.levels.iter().flatten() {
+            let t = &p.tracks[i];
+            let rt = self.tracks[i].as_mut().unwrap();
+            let graph = rt.inst.as_mut().and_then(|i| i.dev.graph_mut());
+            let takes = graph.as_ref().and_then(|g| g.take_digest());
+            if let (Some(d), Some(g)) = (&t.instrument, graph) {
+                plan.attach(g, t, d, takes, None);
+            }
+            let mut input = plan.source(i, t, takes);
+            for f in &mut rt.fx {
+                if f.bypass { continue; }
+                let d = t.effects.iter().find(|d| d.id == f.id).unwrap();
+                let key = f.key.map(|j| plan.keys[j]).unwrap_or_else(|| Some(plan.silence()));
+                if let Some(g) = f.dev.graph_mut() {
+                    plan.attach(g, t, d, input, key);
+                }
+                input = plan.after(t, d, input, key);
+            }
+            plan.keys[i] = input;
+            let output = plan.output(t, input, rt.comp_delay);
+            if let Some(to) = rt.out.filter(|_| rt.out_open) { plan.feed(to, output, 1.0); }
+            for (&(to, gain), &open) in rt.sends.iter().zip(&rt.sends_open) {
+                if open { plan.feed(to, output, gain); }
+            }
+        }
+        plan.stats
+    }
+
+    pub(crate) fn finish_graph_cache(&mut self) -> bool {
+        let mut graphs = vec![];
+        for t in self.tracks.iter_mut().flatten() {
+            if let Some(g) = t.inst.as_mut().and_then(|i| i.dev.graph_mut()) { graphs.push(g); }
+            graphs.extend(t.fx.iter_mut().filter_map(|f| f.dev.graph_mut()));
+        }
+        if !graphs.iter_mut().all(|g| g.tapes_valid()) { return false; }
+        for g in graphs { g.publish(); }
+        true
+    }
+
     /// Render `out.len()` frames, advancing the transport if playing.
     pub fn process(&mut self, out: &mut [Frame]) {
+        self.process_tapped(out, |_, _| {});
+    }
+
+    /// As `process`, but observe each track's post-fader buffer in project order
+    /// once per chunk. Capture a whole DAG in one performance: rerunning a
+    /// free-running plug-in once per solo would give different source signals.
+    /// Taps use the engine clock, before the final master-latency trim.
+    pub fn process_tapped(&mut self, out: &mut [Frame], mut tap: impl FnMut(usize, &[Frame])) {
         let mut done = 0;
         while done < out.len() {
             let mut n = (out.len() - done).min(CHUNK);
@@ -686,6 +811,9 @@ impl Engine {
                 }
             }
             self.block(&mut out[done..done + n]);
+            for (i, track) in self.tracks.iter().enumerate() {
+                if let Some(rt) = track { tap(i, &rt.buf[..n]); }
+            }
             done += n;
         }
     }
