@@ -202,6 +202,9 @@ fn finite(x: f64) -> f64 {
 
 // Interpret postfix operations in blocks: a single dispatch for all samples of
 // an op. Scratch / voice state is preallocated; no project lookups here.
+// A column may access several rows of the register stack at once. Keep the
+// sample index explicit rather than repeatedly splitting row borrows.
+#[expect(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn evaluate(
     node: &Node,
     parents: &[[f64; BLOCK]],
