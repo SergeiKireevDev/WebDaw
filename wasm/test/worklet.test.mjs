@@ -121,8 +121,9 @@ test('in real time, the worklet keeps up and answers the transport, notes and st
     let playing = 0;
     for (let i = 0; i < 60; i++) { await sleep(50); playing = Math.max(playing, level()); }
     const mid = { time: ctx.currentTime, ...(await stats()) };
-    node.port.postMessage({ type: 'seek', tick: 960 * 4 * 2 });
+    // stop, then seek: the other way round a block can play between the two messages
     node.port.postMessage({ type: 'play', on: false });
+    node.port.postMessage({ type: 'seek', tick: 960 * 4 * 2 });
     const afterSeek = await stats();
     node.port.postMessage({ type: 'note', track: 'bass', pitch: 48, velocity: 120, on: true });
     let noteLevel = 0;
