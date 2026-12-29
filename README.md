@@ -89,8 +89,10 @@ Render a project folder without a server:
 
 ## Deploy with Docker
 
-Every commit on `dev` that passes CI is published as an image:
-`ghcr.io/clems4ever/webdaw:latest` (also tagged `:dev` and `:sha-<commit>`). It holds the server and the web
+Every commit on the publishing branch that passes CI is published as an image,
+`ghcr.io/<owner>/webdaw:latest` (also tagged with the branch name and `:sha-<commit>`), for
+example `ghcr.io/clems4ever/webdaw:latest`. The publishing branch is the repository's default
+branch, or the one named by the repository variable `PUBLISH_BRANCH`. It holds the server and the web
 interface, keeps everything under `/data`, listens on port 7890 and is configured by environment
 variables (`DAW_PUBLIC_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET_FILE`; see `daw` without
 arguments for the rest).
