@@ -24,6 +24,8 @@ jobs:
       - run: npm ci
       # the Rust routes, the served JSON and the UI's client types match openapi.yaml
       - run: node generate.mjs --check
+      - name: Comment and mix-branch routing
+        run: node --test ../scripts/comment-bridge.test.mjs
 
   server:
     name: Server (build, lint, tests, coverage)
