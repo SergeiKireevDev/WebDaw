@@ -528,6 +528,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{pid}/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * A file of the project (an audio clip, a sample), for the engine in the browser.
+         * @description The server makes no sound; each listener's browser plays the song, and fetches the files the project refers to from here.
+         */
+        get: operations["getProjectFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{pid}/render-jobs/{job}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                job: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * A browser's answer to a render it was asked for (a WAV file, or {"error"} as JSON).
+         * @description Agents' renders are made by the engine in an open editor of the project, which the server hands them to over the WebSocket (`render_job` events) and which sends the result here.
+         */
+        post: operations["finishRenderJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{pid}/upload": {
         parameters: {
             query?: never;
@@ -586,6 +631,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{pid}/branches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        /** List independent timeline branches and their preview commands, never callback keys. */
+        get: operations["listBranches"];
+        put?: never;
+        /** Request alternatives for a slice, without editing the project. */
+        post: operations["createBranch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{pid}/branches/{bid}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Commit one take as an undoable edit and retire just this branch. */
+        post: operations["applyBranch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{pid}/branches/{bid}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove the alternatives and invalidate any outstanding callback. */
+        post: operations["discardBranch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/hooks/projects/{pid}/branches/{bid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit proposals for this request only. Does not grant project access or apply edits. */
+        post: operations["completeBranch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{pid}/webhook": {
         parameters: {
             query?: never;
@@ -638,8 +763,28 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** React to a comment: eyes (looking at it) or cleared (dealt with). */
+        /** React to a comment: eyes (looking at it) or cleared (dealt with), optionally with a reply. */
         post: operations["react"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{pid}/comments/{cid}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                cid: components["parameters"]["CommentId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Put the song back to its checkpoint, the state it was in when the comment was made (one undoable step). */
+        post: operations["revertComment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -675,7 +820,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** WebSocket with live events, audio, notes, probes and parameter previews. */
+        /** WebSocket with live events: the shared transport, edits, notes played live, comments and render jobs (no audio travels on it). */
         get: operations["socket"];
         put?: never;
         post?: never;
@@ -903,6 +1048,8 @@ export interface components {
             from?: number;
             to?: number;
             actor?: string;
+            /** @description The WebSocket session (from its hello) of the editor making the move. The transport event that follows names it in `by`, so that editor, which already moved its own engine, does not move again. */
+            session?: number;
         };
         NoteRequest: {
             track: string;
@@ -930,6 +1077,57 @@ export interface components {
             can_undo: boolean;
             can_redo: boolean;
         };
+        /** @description A range in quarter-note beats and the sources to vary. Agent comments use tone=false and melody=false with nonempty text. Local generation requires tone, melody or both. */
+        SliceSpec: {
+            revision: number;
+            from: number;
+            to: number;
+            tracks: string[];
+            tone: boolean;
+            melody: boolean;
+            /** @default 4 */
+            count: number;
+            /**
+             * @description Send a mix_branch webhook instead of generating locally.
+             * @default true
+             */
+            agent: boolean;
+            /** @description Musician's instruction for independent proposals. Not a request to edit the live song. */
+            text?: string;
+        };
+        SliceTake: {
+            name?: string;
+            command: {
+                [key: string]: unknown;
+            };
+        };
+        SliceBranch: {
+            id: string;
+            spec: components["schemas"]["SliceSpec"];
+            /** @enum {string} */
+            status: "pending" | "ready" | "failed";
+            error?: string;
+            takes: components["schemas"]["SliceTake"][];
+        };
+        BranchList: {
+            /** @description A project webhook is configured. */
+            agent: boolean;
+            groups: components["schemas"]["SliceBranch"][];
+        };
+        BranchProposals: {
+            /** @description Single-use key from the mix_branch callback. */
+            key: string;
+            /** @description Report failure instead of supplying takes. */
+            error?: string;
+            /** @description Each item needs a short name. For comments choose the requested changes: eq (three gains in ±12 dB), steps (1–128 pitch offsets from -8 to 8), or clips (complete selected audio clips only; each needs clip ID in clip and optionally gain_db, transpose, stretch, offset or a new WAV path in audio/branches/<branch-id>/). No commands. Report an error if unable to follow the comment. */
+            takes?: {
+                [key: string]: unknown;
+            }[];
+        };
+        BranchChoice: {
+            take: number;
+            expected_revision: number;
+        };
         Webhook: {
             url: string | null;
         };
@@ -956,8 +1154,13 @@ export interface components {
         ReactionRequest: {
             /** @enum {string} */
             reaction: "eyes" | "cleared";
+            /** @description Optional plain-text answer or question. Use eyes to leave a question open, cleared when handled. */
+            reply?: string;
             /** @description The comment's own key (keyed endpoint only). */
             key?: string;
+            actor?: string;
+        };
+        RevertRequest: {
             actor?: string;
         };
         /** @description Every device kind with its parameters, and every command. */
@@ -982,6 +1185,7 @@ export interface components {
         ProjectId: string;
         SampleId: string;
         MemberId: string;
+        BranchId: string;
         CommentId: string;
     };
     requestBodies: never;
@@ -1882,6 +2086,61 @@ export interface operations {
             401: components["responses"]["Error"];
         };
     };
+    getProjectFile: {
+        parameters: {
+            query: {
+                /** @description Path in the project folder, e.g. audio/take.wav */
+                path: string;
+            };
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    finishRenderJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                job: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "audio/wav": string;
+            };
+        };
+        responses: {
+            /** @description Taken */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
     uploadAudio: {
         parameters: {
             query: {
@@ -1961,6 +2220,137 @@ export interface operations {
             };
             401: components["responses"]["Error"];
             404: components["responses"]["Error"];
+        };
+    };
+    listBranches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BranchList"];
+                };
+            };
+            401: components["responses"]["Error"];
+        };
+    };
+    createBranch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SliceSpec"];
+            };
+        };
+        responses: {
+            /** @description Queued or ready */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SliceBranch"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+        };
+    };
+    applyBranch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BranchChoice"];
+            };
+        };
+        responses: {
+            /** @description Applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandResults"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+        };
+    };
+    discardBranch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discarded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Error"];
+        };
+    };
+    completeBranch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                bid: components["parameters"]["BranchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BranchProposals"];
+            };
+        };
+        responses: {
+            /** @description Received */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Error"];
+            403: components["responses"]["Error"];
         };
     };
     getWebhook: {
@@ -2095,6 +2485,38 @@ export interface operations {
                     };
                 };
             };
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    revertComment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: components["parameters"]["ProjectId"];
+                cid: components["parameters"]["CommentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RevertRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["Error"];
             401: components["responses"]["Error"];
             404: components["responses"]["Error"];
         };

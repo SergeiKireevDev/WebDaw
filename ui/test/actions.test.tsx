@@ -4,9 +4,14 @@ import '../src/state/session'; // sends the browser to sign in on 401, as in the
 import { get, live, nkey, onProbe, onReconnect, set } from '../src/state/store';
 import { levels, stepMeters, toDb } from '../src/lib/meters';
 import { notifications } from '@mantine/notifications';
-import { renderUI, loadSong, until } from './render';
+import { renderUI, loadSong, tick, until } from './render';
 import { BOB, ME, PID, server, SONG } from './server';
-import { FakeAudioContext, FakeWorkletNode } from './setup';
+import { FakeAudioContext, FakeWorker, FakeWorkletNode } from './setup';
+import { _engine } from '../src/state/engine';
+
+/** The engine's worklet node (the player), and what the app posted to it, by type. */
+const engineNode = () => FakeWorkletNode.all.filter((n) => n.name === 'daw-engine').at(-1)!;
+const posted = (n: FakeWorkletNode, type: string) => n.port.posted.filter((m: any) => m?.type === type) as any[];
 
 const lastTransport = () => [...server.calls].reverse().find((c) => c.song === '/transport')?.body;
 const notes = () => [...document.querySelectorAll('.mantine-Notification-root')].map((n) => n.textContent || '');
@@ -84,21 +89,129 @@ describe('socket', () => {
     expect(new URL(server.ws.url).pathname).toBe(SONG + '/ws');
     expect(server.ws.url).not.toContain('token');
   });
-  test('transport events move the playhead, loop and meters', () => {
-    server.emit({ type: 'transport', playing: true, tick: 960, loop: [0, 3840], meters: { bass: [0.5, 0.25] } });
+  test('the shared transport moves the playhead and loop, and the engine here follows it', async () => {
+    await A.audioOn();
+    const node = engineNode();
+    server.emit({ type: 'transport', playing: true, tick: 960, loop: [0, 3840] });
     expect(get().playing).toBe(true);
     expect(get().loop).toEqual([0, 3840]);
-    server.emit({ type: 'transport', playing: true, tick: 1000, meters: { bass: [0.1, 0.9] } });
-    // the readings reach the meters once their audio is heard, the louder of the two per channel
+    expect(posted(node, 'loop').at(-1)).toEqual({ type: 'loop', range: [0, 3840] });
+    // the event left the server a moment ago: the engine goes where the song is by now
+    const seek = posted(node, 'seek').at(-1);
+    expect(seek.tick).toBeGreaterThan(960); expect(seek.tick).toBeLessThan(960 + 400);
+    expect(posted(node, 'play').at(-1)).toEqual({ type: 'play', on: true });
+    // the engine reports where it is; an echo of the same position does not move it again
+    node.port.onmessage!({ data: { type: 'pos', tick: 1000, playing: true, time: 0 } } as MessageEvent);
+    const seeks = posted(node, 'seek').length;
+    server.emit({ type: 'transport', playing: true, tick: 1010, loop: [0, 3840] });
+    expect(posted(node, 'seek').length).toBe(seeks);
+    server.emit({ type: 'transport', playing: false, tick: 0, loop: null });
+    expect(get().loop).toBeNull();
+    expect(posted(node, 'play').at(-1)).toEqual({ type: 'play', on: false });
+    expect(posted(node, 'seek').at(-1)).toEqual({ type: 'seek', tick: 0 });
+  });
+  test('our own transport moves are not made twice: their echo does not move the engine back', async () => {
+    await A.audioOn();
+    const node = engineNode();
+    server.emit({ type: 'hello', session: 6 });
+    await A.play();
+    // the move says who made it, and the engine here moved at once
+    expect(lastTransport()).toEqual({ action: 'play', session: 6 });
+    expect(posted(node, 'play').at(-1)).toEqual({ type: 'play', on: true });
+    node.port.onmessage!({ data: { type: 'pos', tick: 900, playing: true, time: 0 } } as MessageEvent);
+    const seeks = posted(node, 'seek').length;
+    // its echo, a round trip later, names the position when the server got it: not followed
+    server.emit({ type: 'transport', playing: true, tick: 0, loop: null, by: 6 });
+    expect(posted(node, 'seek').length).toBe(seeks);
+    // someone else's move is followed
+    server.emit({ type: 'transport', playing: true, tick: 7680, loop: null, by: 9 });
+    expect(posted(node, 'seek').at(-1).tick).toBeGreaterThanOrEqual(7680);
+    // an echo that finds the engine in another state corrects it, still without moving it
+    node.port.onmessage!({ data: { type: 'pos', tick: 7700, playing: false, time: 0 } } as MessageEvent);
+    const n = posted(node, 'seek').length;
+    server.emit({ type: 'transport', playing: true, tick: 0, loop: null, by: 6 });
+    expect(posted(node, 'play').at(-1)).toEqual({ type: 'play', on: true });
+    expect(posted(node, 'seek').length).toBe(n);
+  });
+  test('an engine that cannot keep up switches to its light devices, and phones start with them', async () => {
+    await A.audioOn();
+    let node = engineNode();
+    // a computer: full devices, the smallest buffers
+    expect(node.opts.processorOptions.light).toBe(false);
+    expect(FakeAudioContext.last!.opts?.latencyHint).toBe('interactive');
+    const now = vi.spyOn(performance, 'now');
+    const pos = (time: number, wall: number, playing = true) => { now.mockReturnValue(wall); node.port.onmessage!({ data: { type: 'pos', tick: 0, playing, time } } as MessageEvent); };
+    // the audio clock keeps up with the page's: nothing happens
+    pos(0, 1000); pos(1.5, 2500); pos(3.1, 4100);
+    expect(posted(node, 'light')).toHaveLength(0);
+    // stopped, or the context not running: not measured
+    pos(3.2, 9000, false);
+    FakeAudioContext.last!.state = 'suspended'; pos(3.3, 9100); FakeAudioContext.last!.state = 'running';
+    expect(posted(node, 'light')).toHaveLength(0);
+    // it falls behind (the sound stops for seconds): the light devices, said once, and remembered
+    pos(10, 20000); pos(11, 23500);
+    expect(posted(node, 'light')).toEqual([{ type: 'light', on: true }]);
+    expect(_engine.light).toBe(true);
+    await until(() => notes().some((t) => t.includes('could not play the song in real time')));
+    expect(localStorage.getItem('daw-light-engine')).toBe('1');
+    pos(20, 40000); pos(21, 45000); // already light: no second switch
+    expect(posted(node, 'light')).toHaveLength(1);
+    now.mockRestore();
+    // next time it starts light
+    A.audioOff(); await A.audioOn(); node = engineNode();
+    expect(node.opts.processorOptions.light).toBe(true);
+    // a phone: light devices and bigger buffers from the start
+    localStorage.removeItem('daw-light-engine');
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => ({ ...real.call(window, q), matches: q.includes('pointer: coarse') })) as typeof window.matchMedia;
+    try {
+      A.audioOff(); await A.audioOn(); node = engineNode();
+      expect(node.opts.processorOptions.light).toBe(true);
+      expect(FakeAudioContext.last!.opts?.latencyHint).toBe('balanced');
+    } finally { window.matchMedia = real; }
+  });
+  test('meters, device readings and missing files come from the engine', async () => {
+    await A.audioOn();
+    const node = engineNode();
+    node.port.onmessage!({ data: { type: 'meters', meters: { bass: [0.5, 0.25] } } } as MessageEvent);
+    node.port.onmessage!({ data: { type: 'meters', meters: { bass: [0.1, 0.9] } } } as MessageEvent);
     stepMeters(performance.now() + 1000);
     expect(levels.bass.db[0]).toBeCloseTo(toDb(0.5)); expect(levels.bass.db[1]).toBeCloseTo(toDb(0.9));
-    expect(get().loop).toBeNull();
-  });
-  test('probe events reach the subscribers', () => {
     const fn = vi.fn(); const off = onProbe(fn);
-    server.emit({ type: 'probe', devices: [{ id: 'bass/eq', in: -6 }] });
+    node.port.onmessage!({ data: { type: 'probe', devices: [{ id: 'bass/eq', in: -6 }] } } as MessageEvent);
     off();
     expect(fn).toHaveBeenCalledWith(expect.objectContaining({ devices: [{ id: 'bass/eq', in: -6 }] }));
+    // the project refers to a file the engine has not got: it is fetched from the server, once
+    server.files['audio/take.wav'] = new Uint8Array([82, 73, 70, 70]);
+    node.port.onmessage!({ data: { type: 'missing', files: ['audio/take.wav', 'audio/gone.wav'] } } as MessageEvent);
+    await until(() => posted(node, 'file').length === 1);
+    expect(posted(node, 'file')[0]).toMatchObject({ type: 'file', path: 'audio/take.wav' });
+    expect(server.calls.filter((c) => c.song === '/file' && c.path.includes('take.wav'))).toHaveLength(1);
+    // the player asks for audio it lacks: a worker prepares it (never the audio thread), once
+    // however often it is asked meanwhile, and the player is handed the result
+    expect(engineNode().port.posted.length).toBeGreaterThan(0);
+    const workers = FakeWorker.all.length;
+    node.port.onmessage!({ data: { type: 'need-audio', items: [{ path: 'audio/take.wav', stretch: 1 }, { path: 'audio/take.wav', stretch: 1.5 }] } } as MessageEvent);
+    node.port.onmessage!({ data: { type: 'need-audio', items: [{ path: 'audio/take.wav', stretch: 1 }] } } as MessageEvent);
+    await until(() => posted(node, 'audio').length === 1);
+    expect(FakeWorker.all.length).toBe(workers + 1);
+    const job = FakeWorker.all.at(-1)!;
+    expect(job.url).toBe('/engine/audio-worker.js');
+    expect(Object.keys(job.posted[0].files)).toEqual(['audio/take.wav']);
+    expect(job.posted[0].sampleRate).toBe(FakeAudioContext.last!.sampleRate);
+    expect(posted(node, 'audio')[0].entries.map((x: { key: string }) => x.key)).toEqual(['audio/take.wav']);
+    expect(job.terminated).toBe(true);
+    // a file the server does not have: nothing to prepare, nothing handed over
+    node.port.onmessage!({ data: { type: 'need-audio', items: [{ path: 'audio/gone.wav', stretch: 1 }] } } as MessageEvent);
+    await tick(50);
+    expect(posted(node, 'audio')).toHaveLength(1);
+    node.port.onmessage!({ data: { type: 'error', message: 'oops' } } as MessageEvent); // only logged
+    // edits reach the engine as the project changes
+    // the player is started in prepared-audio mode
+    expect(node.opts.processorOptions.preparedAudio).toBe(true);
+    const loads = posted(node, 'load').length;
+    set({ project: { ...get().project!, revision: 42 } });
+    expect(posted(node, 'load').length).toBe(loads + 1);
   });
   test('an agent edit refreshes the project and says who did it', async () => {
     const n = server.calls.filter((c) => c.song === '/state').length;
@@ -122,6 +235,12 @@ describe('socket', () => {
     await until(() => notes().some((t) => t.includes('is looking at')));
     server.emit({ type: 'reaction', comment: { id: 'c9', text: 'short', author: 'human', time: 1, reaction: { reaction: 'cleared', by: 'claude', time: 3 } } });
     await until(() => notes().some((t) => t.includes('cleared the comment')));
+    // a reply that comes with the reaction is announced, and kept on the comment
+    server.emit({ type: 'reaction', comment: { id: 'c9', text: 'short', author: 'human', time: 1, reaction: { reaction: 'cleared', by: 'pi', time: 50 }, reply: { text: 'Done: -3 dB.', by: 'pi', time: 50 } } });
+    await until(() => notes().some((t) => t.includes('cleared the comment “short” and replied')));
+    expect(get().comments[0].reply!.text).toBe('Done: -3 dB.');
+    server.emit({ type: 'reaction', comment: { id: 'c9', text: 'short', author: 'human', time: 1, reaction: { reaction: 'eyes', by: 'pi', time: 60 }, reply: { text: 'Which bar?', by: 'pi', time: 60 } } });
+    await until(() => notes().some((t) => t.includes('replied to the comment “short”')));
   });
   test('a finished render offers the file', async () => {
     server.emit({ type: 'render', url: SONG + '/renders/song.wav', file: 'song.wav', actor: 'claude' });
@@ -130,11 +249,50 @@ describe('socket', () => {
     // a server that names only the file: the address is built for this project
     expect(A.renderUrl(undefined, 'a b.wav')).toBe(SONG + '/renders/a%20b.wav');
   });
-  test('audio frames go to the player', async () => {
+  test('notes played in other browsers (or by agents) play here; ours are not played twice', async () => {
     await A.audioOn();
-    const node = live.audio!.node as unknown as FakeWorkletNode;
+    const node = engineNode();
+    server.emit({ type: 'hello', session: 5 });
+    server.emit({ type: 'note', track: 'bass', pitch: 60, velocity: 90, on: true, from: 8 });
+    server.emit({ type: 'note', track: 'bass', pitch: 62, on: true, from: 5 });
+    server.emit({ type: 'note', track: 'bass', pitch: 64 });
+    expect(posted(node, 'note').map((n) => n.pitch)).toEqual([60, 64]);
+    server.emit({ type: 'panic' });
+    expect(posted(node, 'panic')).toHaveLength(1);
+    // binary frames (an old server's audio) are ignored
     server.ws.receive(new Float32Array([0.1, 0.2]).buffer);
-    expect(node.port.posted.at(-1)).toBeInstanceOf(Float32Array);
+  });
+  test('an editor offers to render for agents, and renders the jobs handed to it', async () => {
+    server.emit({ type: 'hello', session: 3 });
+    await until(() => server.sentOfType('renderer').length === 1);
+    server.emit({ type: 'render_job', id: 'r1', session: 9, from: 0, to: 3840, tail: 1, oversample: 1, sample_rate: null, tracks: [], dry_master: false });
+    server.emit({ type: 'render_job', id: 'r2', session: 3, from: 0, to: 3840, tail: 1, oversample: 2, sample_rate: 44100, tracks: ['bass'], dry_master: true });
+    await until(() => server.calls.some((c) => c.song === '/render-jobs/r2'));
+    expect(FakeWorker.all).toHaveLength(1); // r1 was for another browser
+    expect(FakeWorker.all[0].posted[0]).toMatchObject({ sampleRate: 44100, bits: 32, opts: { from: 0, to: 3840, tail: 1, oversample: 2, tracks: ['bass'], dry_master: true } });
+    expect(FakeWorker.all[0].terminated).toBe(true);
+    // a render that fails sends the reason back instead
+    FakeWorker.fail = 'out of memory';
+    server.emit({ type: 'render_job', id: 'r3', session: 3, from: 0, to: 960, tail: 0, oversample: 1, sample_rate: null, tracks: [], dry_master: false });
+    await until(() => server.calls.some((c) => c.song === '/render-jobs/r3'));
+    expect(server.calls.find((c) => c.song === '/render-jobs/r3')!.body).toEqual({ error: 'out of memory' });
+    // a job for an edit that has not arrived here yet waits for it, then renders that revision
+    FakeWorker.fail = '';
+    const rev = get().project!.revision, workers = FakeWorker.all.length;
+    server.emit({ type: 'render_job', id: 'r4', session: 3, revision: rev + 1, from: 0, to: 960, tail: 0, oversample: 1, sample_rate: null, tracks: [], dry_master: false });
+    await tick(200);
+    expect(FakeWorker.all.length).toBe(workers);
+    set({ project: { ...get().project!, revision: rev + 1 } });
+    await until(() => server.calls.some((c) => c.song === '/render-jobs/r4'));
+    expect(FakeWorker.all.length).toBe(workers + 1);
+  });
+  test('without the engine, nothing offers to render', async () => {
+    server.engineServed = false;
+    _engine.module = null; // forget the compiled one
+    server.emit({ type: 'hello', session: 4 });
+    await tick(50);
+    expect(server.sentOfType('renderer')).toHaveLength(0);
+    _engine.module = null;
   });
   test('closing retries', async () => {
     vi.useFakeTimers();
@@ -151,46 +309,26 @@ describe('socket', () => {
     live.ws = null;
     expect(A.wsSend({ a: 1 })).toBe(false);
   });
-  test('audition plays and releases a note', async () => {
-    vi.useFakeTimers();
-    try {
-      A.audition('bass', 60, 90, 100);
-      expect(server.sentOfType('note')[0]).toMatchObject({ track: 'bass', pitch: 60, velocity: 90, on: true });
-      vi.advanceTimersByTime(150);
-      expect(server.sentOfType('note')[1]).toMatchObject({ pitch: 60, on: false });
-    } finally { vi.useRealTimers(); }
+  test('audition plays and releases a note, here and for the other listeners', async () => {
+    A.audition('bass', 60, 90, 60);
+    await until(() => server.sentOfType('note').length === 1);
+    expect(server.sentOfType('note')[0]).toMatchObject({ track: 'bass', pitch: 60, velocity: 90, on: true });
+    expect(posted(engineNode(), 'note')[0]).toMatchObject({ track: 'bass', pitch: 60, velocity: 90, on: true });
+    await until(() => server.sentOfType('note').length === 2);
+    expect(server.sentOfType('note')[1]).toMatchObject({ pitch: 60, on: false });
+    expect(posted(engineNode(), 'note')[1]).toMatchObject({ pitch: 60, on: false });
   });
-  test('MIDI keys play the selected instrument', async () => {
-    let access: any;
-    const input = { onmidimessage: null as any };
-    (navigator as any).requestMIDIAccess = async () => (access = { inputs: new Map([['a', input]]), onstatechange: null });
-    await A.enableMidi();
-    expect(access.onstatechange).toBeTypeOf('function');
-    set({ sel: { track: 'bass', clip: null } });
-    input.onmidimessage({ data: new Uint8Array([0x90, 64, 100]) });
-    input.onmidimessage({ data: new Uint8Array([0x80, 64, 0]) });
-    input.onmidimessage({ data: null });
-    input.onmidimessage({ data: new Uint8Array([0xb0, 1, 1]) });
-    expect(server.sentOfType('note').map((m) => m.on)).toEqual([true, false]);
-    (navigator as any).requestMIDIAccess = async () => { throw new Error('denied'); };
-    await A.enableMidi();
-    await until(() => notes().some((t) => t.includes('refused')));
-    (navigator as any).requestMIDIAccess = undefined;
-    await A.enableMidi();
-    await until(() => notes().some((t) => t.includes('no Web MIDI')));
-    (navigator as any).requestMIDIAccess = async () => ({ inputs: new Map(), onstatechange: null });
-    await A.enableMidi();
-    await until(() => notes().some((t) => t.includes('no input device')));
-    (navigator as any).requestMIDIAccess = undefined;
-  });
-});
-
-describe('audio and transport', () => {
+  // MIDI input is tested in midi.test.tsx
   test('audio on and off', async () => {
-    A.connect(); await until(() => get().connected);
+    A.audioOff(); // from off, whatever earlier tests left
+    // a new socket: wait for it to open ("connected" is still true from the one it replaces)
+    A.connect(); await until(() => live.ws?.readyState === 1);
     await Promise.all([A.audioOn(), A.audioOn()]);
     expect(get().audioOn).toBe(true);
-    expect(server.sentOfType('audio')).toEqual([{ type: 'audio', on: true }]);
+    // one engine, playing the project into the listening volume; nothing asked of the server
+    expect(FakeWorkletNode.all.filter((n) => n.name === 'daw-engine')).toHaveLength(1);
+    expect(engineNode().connected[0]).toBe(live.audio!.gain);
+    expect(server.sentOfType('audio')).toEqual([]);
     await A.audioOn();
     A.audioOff();
     expect(get().audioOn).toBe(false);
@@ -205,6 +343,12 @@ describe('audio and transport', () => {
     (globalThis as any).AudioContext = FakeAudioContext;
     await A.audioOn();
     expect(get().audioOn).toBe(true);
+    // a server without the engine: nothing can play, and it says so
+    A.audioOff(); server.engineServed = false; _engine.module = null;
+    await A.audioOn();
+    await until(() => notes().some((t) => t.includes('does not provide the audio engine')));
+    expect(get().audioOn).toBe(false);
+    _engine.module = null;
   });
   test('play, stop, toggle, seek', async () => {
     await A.play(); expect(lastTransport()).toEqual({ action: 'play' });
@@ -415,10 +559,26 @@ describe('peaks, render, import', () => {
     A.peaksFor('b.wav'); await until(() => live.peaks['b.wav'] !== 'loading');
     expect(A.peaksFor('b.wav')).toEqual({ seconds: 0, peaks: [] });
   });
-  test('render', async () => {
-    await A.doRender(); expect(server.calls.some((c) => c.song === '/render')).toBe(true);
-    server.failures[SONG + '/render'] = [500, 'disk full']; await A.doRender();
-    await until(() => notes().some((t) => t.includes('disk full')));
+  test('export renders here, in a worker, with the project\'s files, and saves a WAV', async () => {
+    // a clip plays a file: the worker is given it (fetched from the server)
+    const p = get().project!;
+    const vox = p.tracks.find((t) => t.id === 'vox')!;
+    server.files[vox.clips[0].audio!.path] = new Uint8Array([1, 2, 3]);
+    // the download link the app clicks, kept instead of followed
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const saved = () => click.mock.contexts[0] as HTMLAnchorElement;
+    try {
+      await A.doRender();
+      expect(server.calls.some((c) => c.song === '/render')).toBe(false); // nothing rendered on the server
+      const job = FakeWorker.all.at(-1)!.posted[0];
+      expect(job).toMatchObject({ sampleRate: p.sample_rate, bits: 24, opts: {} });
+      expect(Object.keys(job.files)).toContain(vox.clips[0].audio!.path);
+      expect(JSON.parse(job.project).name).toBe(p.name);
+      expect(saved().download).toBe('Test Song.wav');
+      await until(() => notes().some((t) => t.includes('Exported Test Song.wav')));
+      FakeWorker.fail = 'disk full'; await A.doRender();
+      await until(() => notes().some((t) => t.includes('Export failed: disk full')));
+    } finally { click.mockRestore(); }
   });
   test('import needs an audio track, then uploads the file', async () => {
     A.importAudio(); await until(() => notes().some((t) => t.includes('Select an audio track first')));
@@ -447,7 +607,7 @@ describe('peaks, render, import', () => {
 describe('recording', () => {
   const mic = () => { const t = { stop: vi.fn() }; (navigator.mediaDevices as any).getUserMedia = async () => ({ getTracks: () => [t] }); return t; };
   test('needs an audio track and a microphone', async () => {
-    await A.startRecord(); await until(() => notes().some((t) => t.includes('Select an audio track to record')));
+    await A.startRecord(); await until(() => notes().some((t) => t.includes('Select a track to record onto')));
     set({ sel: { track: 'vox', clip: null } });
     (navigator.mediaDevices as any).getUserMedia = undefined;
     await A.startRecord(); await until(() => notes().some((t) => t.includes('only allow it over HTTPS')));

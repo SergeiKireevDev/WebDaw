@@ -1,10 +1,10 @@
 //! The agent tool set. MCP, REST and the CLI all call these same functions.
 
 use crate::analyze;
-use crate::app::{App, Ctl};
+use crate::app::{App, Move};
 use crate::image;
 use crate::model::*;
-use crate::render::{render, RenderOpts};
+use crate::render::RenderOpts;
 use crate::summary;
 use crate::time::*;
 use crate::wav::{self, BitDepth};
@@ -70,7 +70,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "transport",
-            "description": format!("Control live playback heard by people with the web UI open: play, stop, seek, set or clear the loop. {pos}"),
+            "description": format!("Control the transport everyone with the project open follows (each plays the song in their browser): play, stop, seek, set or clear the loop. {pos}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -85,7 +85,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "render",
-            "description": format!("Bounce the project (or a range, or stems) offline to a file in the project's renders/ folder, faster than real time, and return the path plus loudness and peak statistics. Deterministic: the same project renders the same file. {pos}"),
+            "description": format!("Bounce the project (or a range, or stems) offline to a file in the project's renders/ folder, faster than real time, and return the path plus loudness and peak statistics. Deterministic: the same project renders the same file. The server makes no sound: an open Web DAW editor of the project renders it with its engine, so someone must have the project open. {pos}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -96,7 +96,7 @@ pub fn tool_list() -> Value {
                     "format": {"type": "string", "enum": ["wav", "flac", "mp3"], "description": "Default wav (flac/mp3 need ffmpeg on the server)"},
                     "bit_depth": {"type": "string", "enum": ["16", "24", "32f"], "description": "Default 24; 16 and 24 are dithered"},
                     "sample_rate": {"type": "integer", "description": "Default the project's rate"},
-                    "oversample": {"type": "integer", "enum": [1, 2, 4], "description": "Run the engine at this multiple of the sample rate; default 2, or 1 when the project hosts CLAP plugins, which can sound different away from the live rate"},
+                    "oversample": {"type": "integer", "enum": [1, 2, 4], "description": "Run the engine at this multiple of the sample rate; default 2"},
                     "tail": {"type": "number", "description": "Seconds of reverb/delay tail after the end; default 2"},
                     "dry_master": {"type": "boolean", "description": "Bypass master effects"}
                 },
@@ -105,7 +105,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "analyze",
-            "description": format!("Listen without ears: render a range (optionally only some tracks) in memory and report integrated LUFS, true peak, RMS, crest factor, clipping, stereo correlation, six-band spectral balance, estimated key, and plain-language warnings. Set image to also get a spectrogram or waveform picture. {pos}"),
+            "description": format!("Listen without ears (rendered by an open Web DAW editor of the project, as for render): render a range (optionally only some tracks) and report integrated LUFS, true peak, RMS, crest factor, clipping, stereo correlation, six-band spectral balance, estimated key, and plain-language warnings. Set image to also get a spectrogram or waveform picture. {pos}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -243,17 +243,19 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
             let p = app.project();
             let m = p.meter();
             let action = o.get("action").and_then(|v| v.as_str()).ok_or("transport needs \"action\": play, stop, seek, loop or status")?;
+            // the editor that made the move, when one did: it has moved its own engine already
+            let by = o.get("session").and_then(|v| v.as_u64());
             match action {
                 "play" => {
                     if let Some(v) = o.get("position").filter(|v| !v.is_null()) {
-                        app.send(Ctl::Seek(parse_pos(v, m)? as f64));
+                        app.move_transport(Move::Seek(parse_pos(v, m)? as f64), by);
                     }
-                    app.send(Ctl::Play);
+                    app.move_transport(Move::Play, by);
                 }
-                "stop" => app.send(Ctl::Stop),
+                "stop" => app.move_transport(Move::Stop, by),
                 "seek" => {
                     let v = o.get("position").ok_or("seek needs \"position\"")?;
-                    app.send(Ctl::Seek(parse_pos(v, m)? as f64));
+                    app.move_transport(Move::Seek(parse_pos(v, m)? as f64), by);
                 }
                 "loop" => match (o.get("from").filter(|v| !v.is_null()), o.get("to").filter(|v| !v.is_null())) {
                     (Some(a), Some(b)) => {
@@ -261,26 +263,26 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
                         if b <= a {
                             return Err("loop end must be after loop start".into());
                         }
-                        app.send(Ctl::Loop(Some((a, b))));
+                        app.move_transport(Move::Loop(Some((a, b))), by);
                     }
-                    (None, None) => app.send(Ctl::Loop(None)),
+                    (None, None) => app.move_transport(Move::Loop(None), by),
                     _ => return Err("loop needs both \"from\" and \"to\", or neither to clear it".into()),
                 },
                 "status" => {}
                 other => return Err(format!("unknown transport action \"{other}\"; use play, stop, seek, loop or status")),
             }
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            let t = app.transport.lock().unwrap().clone();
+            let t = app.transport_now();
             let lp = t.loop_range.map(|(a, b)| format!("{}..{}", format_pos(a, m), format_pos(b, m))).unwrap_or_else(|| "off".into());
-            let listeners = app.listeners.load(std::sync::atomic::Ordering::Relaxed);
-            let note = if listeners == 0 { " No web UI is listening right now, so nobody hears live playback; use render and analyze to check the sound." } else { "" };
+            // each open web UI plays the song itself, following this transport
+            let listeners = app.clients.load(std::sync::atomic::Ordering::Relaxed);
+            let note = if listeners == 0 { " Nobody has the project open in Web DAW right now, so nobody hears it; render and analyze need an open editor too." } else { "" };
             Ok(ToolOut::text(format!("{} at {} | loop {} | {} listener(s).{}", if t.playing { "playing" } else { "stopped" }, format_pos(t.tick as i64, m), lp, listeners, note)))
         }
         "render" => {
             let p = app.project();
             let (from, to) = range(o, &p)?;
             let tracks = track_list(o, &p)?;
-            let os = o.get("oversample").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or_else(|| crate::render::default_oversample(&p));
+            let os = o.get("oversample").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(crate::render::DEFAULT_OVERSAMPLE);
             if ![1, 2, 4].contains(&os) {
                 return Err("oversample must be 1, 2 or 4".into());
             }
@@ -298,7 +300,7 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
             let tail = o.get("tail").and_then(|v| v.as_f64()).unwrap_or(2.0).clamp(0.0, 30.0);
             let opts = RenderOpts { from, to, tail, oversample: os, sample_rate: sr, tracks: tracks.clone(), dry_master: o.get("dry_master").and_then(|v| v.as_bool()).unwrap_or(false) };
             let started = std::time::Instant::now();
-            let r = render(&p, &app.dir, &opts);
+            let r = app.render_in_browser(&opts)?;
             let elapsed = started.elapsed().as_secs_f64();
             let default_name = if tracks.is_empty() { crate::model::slugify(&p.name) } else { format!("{}-{}", crate::model::slugify(&p.name), tracks.join("+").replace('/', "-")) };
             let name = crate::model::slugify(o.get("name").and_then(|v| v.as_str()).unwrap_or(&default_name));
@@ -349,7 +351,7 @@ pub fn call(app: &Arc<App>, name: &str, args: &Value, actor: &str) -> ToolResult
             let (from, to) = range(o, &p)?;
             let tracks = track_list(o, &p)?;
             let opts = RenderOpts { from, to, tail: 0.0, oversample: 1, sample_rate: None, tracks: tracks.clone(), dry_master: false };
-            let r = render(&p, &app.dir, &opts);
+            let r = app.render_in_browser(&opts)?;
             let a = analyze::analyze(&r.frames, r.sample_rate);
             let m = p.meter();
             let scope = if tracks.is_empty() { "full mix".to_string() } else { format!("tracks {}", tracks.join(", ")) };

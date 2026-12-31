@@ -15,6 +15,7 @@ import * as A from '../src/state/actions';
 import { get, live, runFrame, set } from '../src/state/store';
 import { drag, key, loadSong, renderUI, tick, until } from './render';
 import { PID, server, SONG } from './server';
+import { FakeWorker } from './setup';
 
 const btn = (label: string | RegExp, root: ParentNode = document) => until(() => [...root.querySelectorAll<HTMLElement>('button, [role="button"], [role="tab"], [role="option"]')]
   .find((b) => (typeof label === 'string' ? (b.getAttribute('aria-label') === label || b.textContent?.trim() === label) : label.test(b.getAttribute('aria-label') || b.textContent || ''))));
@@ -34,12 +35,14 @@ describe('header', () => {
     // no back-to-start button: Home does it
     expect(document.querySelector('[aria-label="Back to the start"]')).toBeNull();
     (await btn('Loop')).click(); await until(() => get().loop);
-    (await btn('Record')).click(); await until(() => notes().some((t) => t.includes('Select an audio track')));
+    set({ sel: { track: null, clip: null } });
+    (await btn('Record')).click(); await until(() => notes().some((t) => t.includes('Select a track to record onto')));
     // editing and tools live in the "More" menu
     const more = async (item: string) => { (await btn('More')).click(); (await btn(new RegExp('^' + item))).click(); };
     await more('Undo'); await until(() => server.calls.some((c) => c.song === '/undo'));
     set({ canRedo: true }); await more('Redo'); await until(() => server.calls.some((c) => c.song === '/redo'));
-    await more('Export to WAV'); await until(() => server.calls.some((c) => c.song === '/render'));
+    // exported here: rendered by the engine in a worker, not on the server
+    await more('Export to WAV'); await until(() => FakeWorker.all.length === 1);
     await more('Gestures & shortcuts'); await until(() => document.body.textContent!.includes('Press & hold'));
     modals.closeAll(); await until(() => !document.querySelector('.mantine-Modal-content'));
     // live audio is a switch in the headphones popover
@@ -105,7 +108,7 @@ describe('header', () => {
     (await btn(/Audio on/)).click(); await until(() => !get().audioOn);
     (await btn(/Comments/)).click(); await until(() => get().commentsOpen);
     (await btn('Menu')).click(); (await btn('All actions')).click(); await until(() => document.querySelector('.mantine-Spotlight-content')); spotlight.close();
-    (await btn('Menu')).click(); (await btn('Export to WAV')).click(); await until(() => server.calls.some((c) => c.song === '/render'));
+    (await btn('Menu')).click(); (await btn('Export to WAV')).click(); await until(() => FakeWorker.all.length === 1);
     (await btn('Menu')).click(); (await btn(/Gestures/)).click(); await until(() => document.body.textContent!.includes('Press & hold'));
   });
 
@@ -178,8 +181,9 @@ describe('comments', () => {
   beforeEach(async () => {
     server.comments = [
       { id: 'c1', text: 'too loud', author: 'human', time: Date.now() / 1000, revision: 3, target: { kind: 'clip', label: 'Clip “bass a”', track: 'bass', clip: 'bass/a' }, reaction: null },
-      { id: 'c2', text: 'fixed', author: 'claude', time: 1_600_000_000, target: undefined, reaction: { reaction: 'cleared', by: 'claude', time: 1_600_000_100 } },
+      { id: 'c2', text: 'fixed', author: 'claude', time: 1_600_000_000, target: undefined, reaction: { reaction: 'cleared', by: 'claude', time: 1_600_000_100 }, reply: { text: 'Lowered the bass by 3 dB.', by: 'claude', time: 1_600_000_100 }, checkpoint: true, revision: 1 },
       { id: 'c3', text: 'looking', author: 'human', time: 1_600_000_000, reaction: { reaction: 'eyes', by: 'claude', time: 1_600_000_050 } },
+      { id: 'c4', text: 'new vocal', author: 'human', time: 1_600_000_000, reaction: { reaction: 'eyes', by: 'pi', time: 1_600_000_051 }, reply: { by: 'pi', text: 'Which take?', time: 1_600_000_051 } },
     ];
     await loadSong(); await A.fetchComments();
   });
@@ -188,6 +192,8 @@ describe('comments', () => {
     (await btn(/Comments/)).click();
     await until(() => document.body.textContent!.includes('too loud'));
     expect(document.body.textContent).toContain('👀 claude');
+    expect(document.body.textContent).toContain('Which take?');
+    expect(document.body.textContent).toContain('Replied');
     expect(document.body.textContent).toContain('✓ claude');
     expect(document.body.textContent).toContain('sent');
     (await btn(/Clip “bass a”/)).click();
@@ -196,6 +202,31 @@ describe('comments', () => {
     (await btn('Comment on the selection')).click();
     expect(get().composing).not.toBeNull();
     (await btn(/Comments/)).click(); expect(get().commentsOpen).toBe(false);
+  });
+  test('a reply is shown under its comment, and Revert puts the song back after asking', async () => {
+    set({ commentsOpen: true });
+    await renderUI(<CommentsSide />);
+    await until(() => document.querySelector('.comment-reply'));
+    const replies = [...document.querySelectorAll('.comment-reply')].map((el) => el.textContent);
+    expect(replies).toEqual([expect.stringContaining('Which take?'), expect.stringContaining('Lowered the bass by 3 dB.')]);
+    // only a comment with a checkpoint can be reverted
+    expect([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Revert').length).toBe(1);
+    const dialogButton = (label: string) => until(() => [...document.querySelectorAll<HTMLElement>('.mantine-Modal-content button')].find((b) => b.textContent === label));
+    (await btn('Revert')).click();
+    (await dialogButton('Cancel')).click();
+    await until(() => !document.querySelector('.mantine-Modal-content'));
+    expect(server.songCalls('/comments/c2/revert').length).toBe(0);
+    (await btn('Revert')).click();
+    expect((await until(() => document.querySelector('.mantine-Modal-content')))!.textContent).toContain('taken back');
+    const revision = get().project!.revision;
+    (await dialogButton('Revert')).click();
+    await until(() => server.songCalls('/comments/c2/revert').length === 1 && get().project!.revision > revision);
+    await until(() => document.body.textContent!.includes('Reverted by human'));
+    expect(await btn('Revert again')).toBeTruthy();
+    // a comment that cannot be reverted says why
+    server.comments[1].checkpoint = false;
+    (await btn('Revert again')).click(); (await dialogButton('Revert')).click();
+    await until(() => document.body.textContent!.includes('no checkpoint'));
   });
   test('an empty list', async () => {
     set({ comments: [], commentsOpen: true });
@@ -343,7 +374,8 @@ describe('help and shortcuts', () => {
     key('Delete'); await until(() => server.lastCommand()?.cmd === 'remove_clip' && server.commands.filter((c) => c.cmd === 'remove_clip').length === 2);
     set({ view: { ppb: 22, scrollX: 500, free: true } });
     key('Home'); expect(get().view.scrollX).toBe(0);
-    key('r'); await until(() => notes().some((t) => t.includes('Select an audio track')));
+    set({ sel: { track: null, clip: null } });
+    key('r'); await until(() => notes().some((t) => t.includes('Select a track to record onto')));
     key('?'); await until(() => document.body.textContent!.includes('Gestures & shortcuts'));
     // with a dialog open, keys are left alone
     const n = server.calls.length; key(' '); await tick(30);

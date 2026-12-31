@@ -4,9 +4,11 @@ import { createElement as h, Fragment } from 'react';
 import type { Comment, CommentTarget, HistoryEntry, Note, Project, Tab, Track } from '../lib/types';
 import { PPQ, beats, meter, pitchName, posText, songEnd, trackKind } from '../lib/util';
 import { askText, confirm, errMsg, toast } from '../lib/ui';
-import { pushMeters } from '../lib/meters';
 import { binary, client, ok } from '../api/client';
-import { bumpRedraw, emitProbe, emitReconnect, get, live, nkey, set } from './store';
+import { MixSession } from './mix';
+import { bumpRedraw, emitReconnect, get, live, nkey, set } from './store';
+import { midiRecording, startMidiRecord, stopMidiRecord } from './midi';
+import { engineNote, enginePanic, engineTransport, exportWav, followTransport, heardTick, latencyHint, mySession, noteRoundTrip, offerToRender, relayedNote, renderJob, setSession, startEngine, stopEngine } from './engine';
 
 // ---------------------------------------------------------------- lookups
 export const project = () => get().project;
@@ -33,10 +35,19 @@ export function actorKind(actor: string | undefined | null): 'me' | 'person' | '
 export function pid() { const p = get().pid; if (!p) throw new Error('No project is open.'); return p; }
 const inProject = () => ({ params: { path: { pid: pid() } } });
 type TransportBody = { action: 'play' | 'stop' | 'seek' | 'loop' | 'status' | 'panic'; position?: number; from?: number; to?: number };
-export const transportCall = async (body: TransportBody) => ok(client.POST('/api/projects/{pid}/transport', { ...inProject(), body }));
+/** Move the shared transport. It says which editor moved it (this one's socket session), so its
+ *  echo does not move the engine here again; the round trip also tells how late the server's
+ *  news of other people's moves arrives. */
+export const transportCall = async (body: TransportBody) => {
+  const t0 = performance.now(), session = mySession();
+  const r = await ok(client.POST('/api/projects/{pid}/transport', { ...inProject(), body: session ? { ...body, session } : body }));
+  noteRoundTrip(performance.now() - t0);
+  return r;
+};
 export const songPeaks = async (path: string) => ok(client.GET('/api/projects/{pid}/peaks', { params: { path: { pid: pid() }, query: { path } } }));
 export const getWebhook = async () => ok(client.GET('/api/projects/{pid}/webhook', inProject()));
 export const putWebhook = async (url: string) => ok(client.POST('/api/projects/{pid}/webhook', { ...inProject(), body: { url } }));
+export const revertToComment = async (cid: string) => ok(client.POST('/api/projects/{pid}/comments/{cid}/revert', { params: { path: { pid: pid(), cid } }, body: {} }));
 export const postComment = async (body: { text: string; target?: Record<string, unknown>; context?: Record<string, unknown>; source?: string }) => ok(client.POST('/api/projects/{pid}/comments', { ...inProject(), body }));
 export const getHistory = async () => ok(client.GET('/api/projects/{pid}/history', inProject()));
 /** Where a rendered file of this project can be downloaded or played. */
@@ -84,6 +95,7 @@ export function fetchProject() {
       patch.sel = { track: selTrack, clip: selClip };
       if (!live.roll.drag) live.roll.notes = null;
       set(patch);
+      get().mix?.sync(d.project);
       document.title = d.project.name + ' — Web DAW';
     } finally { fetching = null; }
   })();
@@ -101,37 +113,52 @@ export function connect() {
   live.ws = ws;
   ws.onopen = () => {
     set({ connected: true });
-    if (live.audio) ws.send(JSON.stringify({ type: 'audio', on: true }));
     emitReconnect();
+    get().mix?.refresh();
     fetchProject().then(fetchComments);
   };
   ws.onclose = () => { if (live.ws !== ws) return; set({ connected: false }); wsRetry = window.setTimeout(connect, 1500); };
   ws.onmessage = (e) => {
-    if (e.data instanceof ArrayBuffer) { if (live.audio) live.audio.node.port.postMessage(new Float32Array(e.data), [e.data]); return; }
+    if (typeof e.data !== 'string') return;
     const ev = JSON.parse(e.data);
-    if (ev.type === 'transport') {
+    if (ev.type === 'hello') {
+      // this browser's session; it offers to render for agents when it has the engine
+      setSession(ev.session);
+      void offerToRender((m) => (live.ws === ws ? (ws.send(JSON.stringify(m)), true) : false));
+    } else if (ev.type === 'transport') {
+      // the shared transport moved (here, elsewhere, or an agent): the engine here plays along
       const was = get().playing;
       live.transport = { tick: ev.tick, at: performance.now() };
-      pushMeters(ev.meters || {});
       const loop = ev.loop || null, cur = get().loop;
       if (was !== ev.playing || JSON.stringify(loop) !== JSON.stringify(cur)) set((s) => ({ playing: ev.playing, loop, view: was !== ev.playing ? { ...s.view, free: false } : s.view }));
+      followTransport(ev.playing, ev.tick, loop, ev.by);
       if (was && !ev.playing && rec.on && rec.frames) stopRecord();
-    } else if (ev.type === 'probe') {
-      emitProbe(ev);
+      if (was && !ev.playing && midiRecording()) stopMidiRecord();
+    } else if (ev.type === 'note') {
+      relayedNote(ev);
+    } else if (ev.type === 'panic') {
+      enginePanic();
+    } else if (ev.type === 'render_job') {
+      void renderJob(ev);
     } else if (ev.type === 'project' || ev.type === 'resync') {
       const hh = ev.history as HistoryEntry | undefined;
       // someone else's edit (another contributor, or an agent) is announced; your own is not
       const who = hh ? actorKind(hh.actor) : 'me';
       if (hh && who !== 'me') toast(h(Fragment, null, h('b', null, hh.actor), ' ', hh.label), who === 'agent' ? 'agent' : '');
       fetchProject();
+      if (ev.type === 'resync') get().mix?.refresh();
+    } else if (ev.type === 'branches') {
+      get().mix?.refresh();
     } else if (ev.type === 'comment') {
       gotComment(ev.comment);
     } else if (ev.type === 'reaction') {
       const c = ev.comment as Comment, r = c.reaction!, said = c.text.length > 80 ? c.text.slice(0, 80) + '…' : c.text;
       gotComment(c);
+      const answer = c.reply && c.reply.time === r.time && c.reply.by === r.by ? c.reply.text : '';
+      const excerpt = answer ? `: ${answer.slice(0, 180)}${answer.length > 180 ? '…' : ''}` : '';
       toast(r.reaction === 'eyes'
-        ? h(Fragment, null, '👀 ', h('b', null, r.by), ` is looking at the comment “${said}”`)
-        : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”`), 'agent', 7000);
+        ? h(Fragment, null, '👀 ', h('b', null, r.by), answer ? ` replied to the comment “${said}”${excerpt}` : ` is looking at the comment “${said}”`)
+        : h(Fragment, null, '✓ ', h('b', null, r.by), ` cleared the comment “${said}”${answer ? ' and replied' + excerpt : ''}`), 'agent', 7000);
     } else if (ev.type === 'render') {
       const url = `${renderUrl(ev.url, ev.file)}?t=${Date.now()}`;
       toast(h('div', null,
@@ -163,20 +190,22 @@ export function audioOn() {
   return audioStarting;
 }
 async function startAudio() {
+    let ctx: AudioContext | null = null;
     try {
       const p = get().project; if (!p) return;
-      const ctx = new AudioContext({ sampleRate: p.sample_rate, latencyHint: 'interactive' });
-      await ctx.audioWorklet.addModule(new URL('/worklet.js', location.origin).href);
-      const node = new AudioWorkletNode(ctx, 'stream-player', { numberOfInputs: 0, outputChannelCount: [2] });
-      // the listening volume sits between the stream and the speakers
+      ctx = new AudioContext({ sampleRate: p.sample_rate, latencyHint: latencyHint() });
+      // the listening volume sits between the engine and the speakers
       const gain = ctx.createGain();
-      gain.gain.value = monitorGain();
-      node.connect(gain).connect(ctx.destination);
+      // the Full mix plays its own auditions: the song stays silent meanwhile
+      gain.gain.value = get().mix ? 0 : monitorGain();
+      gain.connect(ctx.destination);
+      // the song is played here, by the engine in this browser (the server makes no sound)
+      const node = await startEngine(ctx, gain);
+      if (!node) { ctx.close(); toast('This server does not provide the audio engine (/engine/daw.wasm), so nothing can play here.', 'err', 9000); return; }
       if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
       live.audio = { ctx, node, gain };
-      wsSend({ type: 'audio', on: true });
       set({ audioOn: true });
-    } catch (e) { toast('Could not start audio: ' + errMsg(e), 'err'); }
+    } catch (e) { ctx?.close(); toast('Could not start audio: ' + errMsg(e), 'err'); }
 }
 /** Gain for the listening volume: a squared curve, so the slider feels even to the ear (100 = unity). */
 export function monitorGain() {
@@ -184,10 +213,25 @@ export function monitorGain() {
   return s.monitorMuted ? 0 : Math.pow(s.monitorVolume / 100, 2);
 }
 function applyMonitorGain() {
+  const mix = get().mix;
+  mix?.setGain(monitorGain());
   const a = live.audio; if (!a?.gain) return;
-  // a short ramp instead of a jump, so moving the slider does not click
-  a.gain.gain.setTargetAtTime(monitorGain(), a.ctx.currentTime, 0.015);
+  // Don't mix shared playback into the private audition, or stop anyone else's playback.
+  a.gain.gain.setTargetAtTime(mix ? 0 : monitorGain(), a.ctx.currentTime, 0.015);
 }
+export function openMix() {
+  const { mix, recording, project } = get();
+  if (mix) return mix;
+  if (recording || !project) return null;
+  const session = new MixSession(pid(), project, monitorGain(), fetchProject);
+  set({ mix: session }); applyMonitorGain();
+  return session;
+}
+export function closeMix() {
+  const { mix } = get(); if (!mix) return;
+  mix.dispose(); set({ mix: null }); applyMonitorGain();
+}
+export function toggleMix() { if (get().mix) closeMix(); else openMix(); }
 /** Set how loud the live audio plays in this browser (0–100). Moving it up unmutes. */
 export function setMonitorVolume(v: number) {
   const volume = Math.round(Math.max(0, Math.min(100, v)));
@@ -204,49 +248,66 @@ export function toggleMonitorMute() {
 }
 export function audioOff() {
   if (!live.audio) return;
-  wsSend({ type: 'audio', on: false });
+  stopEngine();
   live.audio.ctx.close(); live.audio = null;
   set({ audioOn: false });
 }
+/** Play a note now, here, and in the other listeners' browsers (the server relays it). */
+export function liveNote(trackId: string, pitch: number, velocity: number, on: boolean) {
+  engineNote(trackId, pitch, velocity, on);
+  wsSend({ type: 'note', track: trackId, pitch, velocity, on });
+}
 export function audition(trackId: string, pitch: number, velocity = 100, ms = 280) {
-  if (!live.ws || live.ws.readyState !== 1) return;
-  audioOn();
-  wsSend({ type: 'note', track: trackId, pitch, velocity, on: true });
-  setTimeout(() => wsSend({ type: 'note', track: trackId, pitch, on: false }), ms);
+  audioOn().then(() => {
+    liveNote(trackId, pitch, velocity, true);
+    setTimeout(() => liveNote(trackId, pitch, 0, false), ms);
+  });
 }
 
 // --------------------------------------------------------------- transport
+/** The position being heard: from the engine here when it plays, else the shared transport's. */
 export function nowTick() {
+  const heard = heardTick();
+  if (heard !== null) return heard;
   const t = live.transport, s = get(), p = s.project;
   if (!s.playing || !p) return t.tick;
-  // the server renders ~40 ms ahead and the browser buffers ~90 ms more
-  const lag = live.audio ? 0.13 + (live.audio.ctx.outputLatency || 0) : 0.04;
-  let tick = t.tick + ((performance.now() - t.at) / 1000 - lag) * p.tempo / 60 * PPQ;
+  let tick = t.tick + (performance.now() - t.at) / 1000 * p.tempo / 60 * PPQ;
   const loop = s.loop;
   if (loop && tick >= loop[1]) tick = loop[0] + ((tick - loop[0]) % (loop[1] - loop[0]));
   return Math.max(0, tick);
 }
+// Transport actions move the engine here at once, and the shared transport on the server, which
+// tells every listener (this one included: its echo is within the engine's slack, so not heard).
 export async function play() {
+  const mix = get().mix; if (mix) return mix.play();
   await audioOn();
   // at the end of the song (and not looping) the server would stop again at once: start from the top
   const p = get().project;
   if (p && !get().loop && nowTick() >= songEnd(p)) await seek(0);
+  engineTransport({ play: true });
   await transportCall({ action: 'play' }).catch((e) => toast(errMsg(e), 'err'));
 }
-export async function stop() { await transportCall({ action: 'stop' }).catch((e) => toast(errMsg(e), 'err')); }
-export const togglePlay = () => (get().playing ? stop() : play());
+export async function stop() {
+  const mix = get().mix; if (mix) return mix.stop();
+  // stopping when already stopped goes back to the start, as the server does
+  engineTransport(get().playing ? { play: false } : { play: false, seek: 0 });
+  await transportCall({ action: 'stop' }).catch((e) => toast(errMsg(e), 'err'));
+}
+export const togglePlay = () => (get().mix || !get().playing ? play() : stop());
 export async function seek(tick: number) {
   live.transport = { tick, at: performance.now() };
-  if (live.audio) live.audio.node.port.postMessage('flush');
+  engineTransport({ seek: tick });
   set((s) => ({ redraw: s.redraw + 1 }));
   await transportCall({ action: 'seek', position: tick / PPQ }).catch(() => {});
 }
 export async function toggleLoop() {
+  const mix = get().mix; if (mix) return mix.toggleLoop();
   try {
-    if (get().loop) { await transportCall({ action: 'loop' }); set({ loop: null }); return; }
+    if (get().loop) { engineTransport({ loop: null }); await transportCall({ action: 'loop' }); set({ loop: null }); return; }
     const [, c] = findClip(get().sel.clip);
     const p = get().project!;
     const from = c ? c.start : 0, to = c ? c.start + c.length : songEnd(p);
+    engineTransport({ loop: [from, to] });
     await transportCall({ action: 'loop', from: from / PPQ, to: to / PPQ });
     set({ loop: [from, to] });
   } catch (e) { toast(errMsg(e), 'err'); }
@@ -254,6 +315,7 @@ export async function toggleLoop() {
 /** Loop a span (ticks); the playhead jumps into it if it is outside. Shared by every ruler. */
 export async function setLoop(a: number, b: number) {
   try {
+    engineTransport({ loop: [a, b] });
     await transportCall({ action: 'loop', from: a / PPQ, to: b / PPQ });
     set({ loop: [a, b] });
     const now = nowTick(); if (now < a || now >= b) await seek(a);
@@ -261,7 +323,7 @@ export async function setLoop(a: number, b: number) {
 }
 export async function clearLoop() {
   if (!get().loop) return;
-  try { await transportCall({ action: 'loop' }); set({ loop: null }); } catch (e) { toast(errMsg(e), 'err'); }
+  try { engineTransport({ loop: null }); await transportCall({ action: 'loop' }); set({ loop: null }); } catch (e) { toast(errMsg(e), 'err'); }
 }
 /** Snap a tick to the arrangement's grid: a beat when beats are wide enough on screen, else a bar. */
 /** Snap to the bar or beat in view; `fine` snaps to 1/16, and 'free' to 5 ticks (about 1/200 of a beat). */
@@ -329,7 +391,7 @@ export function selectClip(id: string | null) {
   live.roll.notes = null;
   set((s) => ({ sel: { ...s.sel, clip: id } }));
 }
-export function setTab(tab: Tab) { set({ tab, mobileView: 'panel' }); }
+export function setTab(tab: Tab) { closeMix(); set({ tab, mobileView: 'panel' }); }
 /** Open the Automation tab's editor on one control ("volume", "pan" or "<device id>:<param>"). */
 export function openAutomation(trackId: string, target: string) {
   if (!track(trackId)) return;
@@ -422,11 +484,8 @@ export function peaksFor(path: string) {
 }
 
 // -------------------------------------------------------- render, import
-export async function doRender() {
-  const close = toast('Rendering…', '', 0);
-  try { await ok(client.POST('/api/projects/{pid}/render', { ...inProject(), body: {} })); } catch (e) { toast(errMsg(e), 'err'); }
-  close();
-}
+/** Export the song as a WAV file, rendered here by the engine in this browser. */
+export const doRender = () => exportWav();
 export function importAudio() {
   const t = track(get().sel.track);
   if (!t || t.kind !== 'audio') { toast('Select an audio track first (add one with “+ Audio”).'); return; }
@@ -444,15 +503,22 @@ export function importAudio() {
 
 // -------------------------------------------------------------- recording
 const rec = { on: false, chunks: [] as Float32Array[][], frames: 0, stream: null as MediaStream | null, src: null as MediaStreamAudioSourceNode | null, startTick: null as number | null, track: '' };
-export const toggleRecord = () => (rec.on ? stopRecord() : startRecord());
+// the record button: notes from MIDI onto an instrument track, sound from the microphone onto an audio track
+export const toggleRecord = () => {
+  if (rec.on) return stopRecord();
+  if (midiRecording()) return stopMidiRecord();
+  if (get().mix) return toast('Return to the arrangement to record.');
+  return track(get().sel.track)?.kind === 'instrument' ? startMidiRecord() : startRecord();
+};
 export async function startRecord() {
   const t = track(get().sel.track);
-  if (!t || t.kind !== 'audio') { toast('Select an audio track to record onto (add one with “+ Audio”).'); return; }
+  if (!t || t.kind !== 'audio') { toast('Select a track to record onto: an audio track for the microphone, an instrument track for a MIDI keyboard.'); return; }
   if (!navigator.mediaDevices?.getUserMedia) { toast('The microphone is not available here: browsers only allow it over HTTPS or on localhost.', 'err', 8000); return; }
   try {
     await audioOn(); if (!live.audio) return;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     const ctx = live.audio.ctx; const src = ctx.createMediaStreamSource(stream);
+    await ctx.audioWorklet.addModule(new URL('/worklet.js', location.origin).href);
     const node = new AudioWorkletNode(ctx, 'recorder', { numberOfInputs: 1, numberOfOutputs: 0 });
     Object.assign(rec, { on: true, chunks: [], frames: 0, stream, src, startTick: null, track: t.id });
     node.port.onmessage = (e) => {
@@ -493,27 +559,6 @@ export async function stopRecord() {
   rec.chunks = [];
 }
 
-// -------------------------------------------------------------- MIDI input
-export async function enableMidi() {
-  const nav = navigator as Navigator & { requestMIDIAccess?: () => Promise<MIDIAccess> };
-  if (!nav.requestMIDIAccess) { toast('This browser has no Web MIDI support.', 'err'); return; }
-  try {
-    const access: MIDIAccess = await nav.requestMIDIAccess();
-    const hook = () => { let n = 0; for (const inp of access.inputs.values()) { inp.onmidimessage = onMidi; n++; } return n; };
-    access.onstatechange = hook; const n = hook();
-    toast(n ? `MIDI input on (${n} device${n > 1 ? 's' : ''}). Keys play the selected instrument track.` : 'MIDI is enabled, but no input device is connected yet.');
-  } catch (e) { toast('MIDI access was refused: ' + errMsg(e), 'err'); }
-}
-function onMidi(e: { data: Uint8Array | null }) {
-  if (!e.data) return;
-  const [status, pitch, vel] = e.data; const type = status & 0xf0;
-  const t = track(get().sel.track);
-  if (!t || t.kind !== 'instrument' || (type !== 0x90 && type !== 0x80)) return;
-  const on = type === 0x90 && vel > 0;
-  if (on) audioOn();
-  wsSend({ type: 'note', track: t.id, pitch, velocity: vel, on });
-}
-
 // ---------------------------------------------------------------- comments
 // A comment is about a target: what a menu was opened on, or the current selection. The server
 // posts it to the configured webhook and keeps it beside the project, with its target and
@@ -539,6 +584,12 @@ export const T = {
 /** What a comment made without a menu is about: selected notes, else the selected clip, the loop, the selected track. */
 export function selectionTarget(): CommentTarget {
   const s = get();
+  if (s.mix) {
+    const slice = s.mix.state.getState().slice;
+    if (!slice) return T.project();
+    const [a, b] = slice, range = T.range(a, b);
+    return { ...range, label: `Full mix · ${range.label}`, from: a / PPQ, to: b / PPQ };
+  }
   const [t, c] = findClip(s.sel.clip);
   if (s.tab === 'roll' && t && c && !c.audio && live.roll.sel.size) {
     const notes = (live.roll.notes || c.notes).filter((n) => live.roll.sel.has(nkey(n)));
@@ -551,12 +602,27 @@ export function selectionTarget(): CommentTarget {
 }
 export function openComment(target: CommentTarget) {
   const s = get(), loop = s.loop;
+  if (s.mix) {
+    const slice = s.mix.state.getState().slice;
+    set({ composing: { target, context: { tab: 'mix', playhead: s.mix.position() / PPQ,
+      selection: { track: null, clip: null, loop: slice ? [slice[0] / PPQ, slice[1] / PPQ] : null } } } });
+    return;
+  }
   // what was selected when the comment was started, whatever the target is (ids only: the
   // receiver can read the project itself; the loop and playhead are not in it)
   set({ composing: { target, context: { playhead: beats(nowTick()), tab: s.tab, selection: { track: s.sel.track, clip: s.sel.clip, loop: loop ? [beats(loop[0]), beats(loop[1])] : null } } } });
 }
 export async function fetchComments() {
   try { set({ comments: (await ok(client.GET('/api/projects/{pid}/comments', inProject()))).comments as unknown as Comment[] }); } catch { /* shown elsewhere */ }
+}
+/** Put the song back to how it was when the comment was made, after asking. Undo takes it back. */
+export async function revertComment(c: Comment) {
+  const since = c.revision != null && get().project ? get().project!.revision - c.revision : 0;
+  const yes = await confirm('Revert to before this comment',
+    `The song goes back to how it was when this comment was made${since > 0 ? `: ${since} change${since > 1 ? 's' : ''} since then, by anyone, ${since > 1 ? 'are' : 'is'} taken back` : ''}. Undo (Ctrl+Z) brings ${since > 1 ? 'them' : 'it'} back.`, 'Revert', true);
+  if (!yes) return;
+  try { gotComment(await revertToComment(c.id) as unknown as Comment); await fetchProject(); toast('The song is back to how it was before the comment. Undo brings the changes back.'); }
+  catch (e) { toast(errMsg(e), 'err', 7000); }
 }
 export function gotComment(c: Comment) {
   set((s) => { const list = [...s.comments]; const i = list.findIndex((x) => x.id === c.id); if (i < 0) list.push(c); else list[i] = c; return { comments: list }; });
@@ -582,6 +648,15 @@ export async function setWebhook() {
  *  since is named in a notification; the rest is still restored. */
 export async function showComment(c: Comment) {
   const tg = c.target || ({} as CommentTarget), cx = c.context || {}, sel = cx.selection || ({} as NonNullable<typeof cx.selection>);
+  if (cx.tab === 'mix') {
+    const mix = openMix();
+    if (mix && tg.kind === 'range' && tg.from != null && tg.to != null) {
+      const a = Math.max(0, Math.round(tg.from * PPQ)), b = Math.min(mix.end, Math.round(tg.to * PPQ));
+      if (b > a) { mix.fit(); mix.select([a, b]); }
+    }
+    return;
+  }
+  closeMix();
   const gone: string[] = [];
   const t = track(tg.track) || track(sel.track);
   if (tg.track && !track(tg.track)) gone.push('its track');

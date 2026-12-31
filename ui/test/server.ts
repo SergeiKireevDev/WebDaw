@@ -44,8 +44,13 @@ export class FakeServer {
   canUndo = true; canRedo = false;
   transport = { playing: false, tick: 0, loop_range: null as [number, number] | null };
   commands: Record<string, any>[] = [];
+  /** Whether /engine/daw.wasm is served (the app cannot play without it). */
+  engineServed = true;
+  /** Project files the browser's engine fetched, and what to answer. */
+  files: Record<string, Uint8Array> = {};
   calls: Call[] = [];
   comments: Comment[] = [];
+  branches: import('../src/api/client').Schemas['SliceBranch'][] = [];
   history: HistoryEntry[] = [{ revision: 6, actor: 'human', label: 'Add track', time: 1_800_000_000 }, { revision: 7, actor: 'claude', label: 'Set tempo', time: 1_800_000_100 }];
   webhook: string | null = 'https://hooks.example.com/secret/abc';
   /** Next responses to fail, by path prefix (full path, e.g. `${SONG}/transport`): status and message. */
@@ -109,6 +114,10 @@ export class FakeServer {
     for (const [prefix, [status, error]] of Object.entries(this.failures)) {
       if (path.startsWith(prefix)) { delete this.failures[prefix]; return err(status, error); }
     }
+
+    // the audio engine (the smallest valid WebAssembly module: compiled, then handed to the fake worklet)
+    if (path === '/engine/daw.wasm') return this.engineServed ? new Response(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) : err(404, 'not here');
+    if (path === '/engine/worklet.js' || path === '/engine/render-worker.js') return new Response('', { headers: { 'content-type': 'text/javascript' } });
 
     // public
     if (path === '/auth/config') return json(this.authConfig);
@@ -193,7 +202,29 @@ export class FakeServer {
   }
 
   private song(sub: string, method: string, body: any, u: URL, json: (d: unknown, s?: number) => Response, err: (s: number, e: string) => Response): Response {
+    if (sub.startsWith('/render-jobs/')) return json(null, 204); // a render this browser was asked for
+    const branch = /^\/branches\/([^/]+)\/(apply|discard)$/.exec(sub);
+    if (branch) {
+      this.branches = this.branches.filter(g => g.id !== branch[1]);
+      if (branch[2] === 'discard') return json(null, 204);
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json({ revision: this.project.revision });
+    }
+    const revert = /^\/comments\/([^/]+)\/revert$/.exec(sub);
+    if (revert && method === 'POST') {
+      const c = this.comments.find((x) => x.id === revert[1]);
+      if (!c?.checkpoint) return err(404, 'this comment has no checkpoint');
+      c.reverted = { by: 'human', time: 1_800_000_300, revision: this.project.revision + 1 };
+      this.project = { ...this.project, revision: this.project.revision + 1 };
+      return json(c);
+    }
     switch (sub) {
+      case '/branches': {
+        if (method === 'GET') return json({ agent: !!this.webhook, groups: this.branches });
+        const g = { id: 'group' + ++this.seq, spec: body, status: body.agent ? 'pending' as const : 'ready' as const,
+          takes: body.agent ? [] : Array.from({ length: body.count }, (_, i) => ({ command: { cmd: 'vary_slice', variant: i + 1 } })) };
+        this.branches.push(g); return json(g);
+      }
       case '/state': return json({ project: this.project, can_undo: this.canUndo, can_redo: this.canRedo, transport: this.transport });
       case '/history': return json({ history: this.history, can_undo: this.canUndo, can_redo: this.canRedo });
       case '/comments': {
@@ -206,6 +237,7 @@ export class FakeServer {
       case '/webhook':
         if (method === 'POST') this.webhook = body.url || null;
         return json({ url: this.webhook });
+      case '/file': { const f = this.files[u.searchParams.get('path') || '']; return f ? new Response(f.slice(), { headers: { 'content-type': 'audio/wav' } }) : err(404, 'no such file'); }
       case '/peaks': return json({ seconds: 4, peaks: Array.from({ length: 400 }, (_, i) => Math.abs(Math.sin(i / 7)) * 0.8) });
       case '/upload': return json({ path: 'audio/' + (u.searchParams.get('name') || 'upload.wav') });
       case '/render': return json({ text: 'rendered' });
